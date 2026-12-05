@@ -30,6 +30,28 @@ class DesktopProxyTests(unittest.TestCase):
         self.desktop.apply({"mode":"auto","autoconfig-url":"https://example.invalid/proxy.pac",
                             "http/host":"old.example","http/port":7080,"http/use-authentication":True})
 
+    def test_first_source_respects_existing_proxy_and_explicit_opt_out(self):
+        with patch.dict(os.environ, XDG_CURRENT_DESKTOP="ubuntu:GNOME"), patch.object(subscription, "desktop_ready"):
+            self.assertIn("保留", proxy.on_first_source())
+            self.assertEqual(self.desktop.read(["mode"]), {"mode":"auto"})
+            self.desktop.apply({"mode":"none"})
+            self.assertIn("接管", proxy.on_first_source())
+            self.assertEqual(proxy.status(), "on")
+            proxy.set_enabled(False)
+            self.assertEqual(proxy.on_first_source(), "")
+            self.assertEqual(self.desktop.read(["mode"]), {"mode":"none"})
+            proxy.set_enabled(True)
+            proxy.restore()  # Removal of the last source is temporary.
+            self.assertIn("接管", proxy.on_first_source())
+
+    def test_first_source_requires_gnome_and_ready_listener(self):
+        self.desktop.apply({"mode":"none"})
+        with patch.dict(os.environ, XDG_CURRENT_DESKTOP="KDE"):
+            self.assertEqual(proxy.on_first_source(), "")
+        with patch.dict(os.environ, XDG_CURRENT_DESKTOP="GNOME"), self.assertRaises(ControlError):
+            proxy.on_first_source()
+        self.assertEqual(self.desktop.read(["mode"]), {"mode":"none"})
+
     def test_port_must_be_ready_and_ownership_survives_repeated_enable(self):
         original = self.desktop.read(proxy.target(),user=True)
         with self.assertRaises(ControlError):

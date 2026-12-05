@@ -220,7 +220,7 @@ class RouteWindow(Gtk.ApplicationWindow):
         self.home = HomeView(self.open_service, self.navigate, brand_pixbuf)
         self.stack.add_named(self.home.page, "home")
         self.management = ManagementView(self.change_source, self.remove_subscription,
-                                         self.launch_proxy_app, self.open_subscription, self.core_action, self.desktop_action)
+                                         self.core_action, self.desktop_action)
         self.stack.add_named(self.management.sources_page, "sources")
         self.stack.add_named(self.management.proxy_page, "proxy")
         self.stats_view = SubscriptionStatsView()
@@ -559,7 +559,7 @@ class RouteWindow(Gtk.ApplicationWindow):
             view.follow.set_sensitive(bool(idle and ready))
             with view.follow.handler_block(view.follow_handler):
                 view.follow.set_active_id(subscription.general_follow())
-            view.engine_label.set_text("代理内核 · " + engine)
+            view.engine_label.set_text("Mihomo" if engine == "mihomo" else engine)
             automatic = bool(stamp and route_tool.auto_core_enabled())
             status = "后台自动接管已启用" if automatic else "后台自动接管未启用"
             recovery = route_tool.read_json("core-recovery.json")
@@ -680,14 +680,6 @@ class RouteWindow(Gtk.ApplicationWindow):
             GLib.idle_add(finish,message)
         threading.Thread(target=run,daemon=True).start()
 
-
-    def launch_proxy_app(self, *_):
-        try:
-            subscription.launch_antigravity()
-            message = "已发送 Antigravity 启动请求。"
-        except (OSError, RuntimeError) as err:
-            message = str(err) if isinstance(err, route_tool.control.ControlError) else "启动失败。"
-        self.management.proxy_feedback.set_text(message)
 
     def open_guide(self):
         guide = Path(__file__).resolve().with_name("使用说明.md")

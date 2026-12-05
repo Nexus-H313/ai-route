@@ -167,6 +167,12 @@ class SubscriptionTest(unittest.TestCase):
         self.assertEqual(sub.proxy_port(), sub.DEFAULT_PORT)
         sub.confirm_listener(self.proc.pid)
 
+    def test_startup_check_follows_port_published_by_core(self):
+        route_tool.change_source("import", self.url)
+        selected = sub.proxy_port()
+        with patch.object(sub, "proxy_port", side_effect=[sub.LEGACY_PORT, selected]):
+            sub.confirm_listener(self.proc.pid)
+
     def add_two(self):
         self.other = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Handler)
         self.other.payload = b"backup-path"

@@ -29,6 +29,9 @@ COLORS = {
     "sel_ink":    ("#073e84", "#d8eaff"),
     "good":       ("#247249", "#80d6a4"),
     "warning":    ("#7e5616", "#f6cb84"),
+    "trend_gemini": ("#4269ce", "#92b4ff"),
+    "trend_claude": ("#ab563b", "#f2a384"),
+    "trend_openai": ("#227864", "#75cdb4"),
     "warn_bg":    ("#fff4df", "#423623"),
 }
 

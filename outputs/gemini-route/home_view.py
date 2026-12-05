@@ -1,7 +1,8 @@
 """Read-only service dashboard. Each card opens the existing route controls."""
 import math
 import time
-from gi.repository import Gtk, Pango
+import cairo
+from gi.repository import Gdk, Gtk, Pango
 
 from management_view import button, card, page, style, text
 from targets import PRESETS
@@ -16,68 +17,241 @@ def value_label(css):
     return label
 
 
-COLORS = {"gemini": "#417bdd", "claude": "#c56946", "openai": "#29866e"}
+SERVICE_NAMES = {"gemini": "Gemini", "claude": "Claude", "openai": "GPT"}
+TREND_WINDOW = 3600
+MAX_LINE_GAP = 900
 
 
-class ResponseTrend(Gtk.DrawingArea):
-    def __init__(self):
+def trend_samples(report, now):
+    points = []
+    for point in report.get("trend", []):
+        if not isinstance(point, dict) or "seconds" not in point:
+            continue
+        stamp, value = point.get("ts"), point["seconds"]
+        if type(stamp) not in (int, float) or not now - TREND_WINDOW <= stamp <= now:
+            continue
+        if value is not None and (type(value) not in (float, int) or not math.isfinite(value) or value < 0):
+            continue
+        points.append(point)
+    return sorted(points, key=lambda p: p["ts"])
+
+
+class TrendPlot(Gtk.DrawingArea):
+    def __init__(self, service):
         super().__init__()
-        self.series = {}
-        self.set_size_request(-1, 112)
-        self.connect("draw", self.draw_trend)
-        self.get_accessible().set_name("最近一小时主线响应耗时")
-        self.set_tooltip_text("每个点取主线该次复核两个入口的最慢耗时。叉号表示至少一次探测失败。")
+        self.service = service
+        self.points = []
+        self.end, self.upper = 0, 1
+        self.pointer_x = None
+        self.set_size_request(40, 54)
+        self.set_hexpand(True)
+        self.get_accessible().set_name(SERVICE_NAMES[service] + " 主线响应趋势")
+        self.set_has_tooltip(True)
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("motion-notify-event", self.motion)
+        self.connect("leave-notify-event", self.leave)
+        self.connect("query-tooltip", self.tooltip)
+        self.connect("draw", self.draw_plot)
+
+    def x(self, stamp):
+        width = max(1, self.get_allocated_width() - 12)
+        return 6 + (1 - (self.end - stamp) / TREND_WINDOW) * width
+
+    def nearest(self, x):
+        if x is None or not self.points:
+            return None
+        point = min(self.points, key=lambda p: abs(self.x(p["ts"]) - x))
+        return point if abs(self.x(point["ts"]) - x) <= 12 else None
+
+    def motion(self, widget, event):
+        before = self.nearest(self.pointer_x)
+        self.pointer_x = event.x
+        if before is not self.nearest(self.pointer_x):
+            self.queue_draw()
+        return False
+
+    def leave(self, *_):
+        self.pointer_x = None
+        self.queue_draw()
+        return False
+
+    def tooltip(self, widget, x, y, keyboard, tooltip):
+        point = self.points[-1] if keyboard and self.points else self.nearest(x)
+        if point is None:
+            return False
+        stamp = time.strftime("%H:%M:%S", time.localtime(point["ts"]))
+        result = "探测失败" if point["seconds"] is None else f"{point['seconds']:.2f} 秒"
+        tip = f"{SERVICE_NAMES[self.service]}   {stamp}\n{result}"
+        if point.get("node"):
+            tip += "  ·  " + point["node"]
+        tooltip.set_text(tip)
+        return True
+
+    def draw_plot(self, widget, cr):
+        if not self.points:
+            return False
+        width, height = self.get_allocated_width(), self.get_allocated_height()
+        top, bottom = 5, height - 10
+        if bottom <= top or width <= 12:
+            return False
+        ctx = self.get_style_context()
+        _, ink = ctx.lookup_color("route_trend_" + self.service)
+        _, grid = ctx.lookup_color("route_secondary")
+        _, warning = ctx.lookup_color("route_warning")
+
+        def dot(x, y, radius):
+            cr.new_sub_path()
+            cr.arc(x, y, radius, 0, 2 * math.pi)
+            cr.fill()
+
+        def draw_run(run):
+            if not run:
+                return
+            cr.set_source_rgb(ink.red, ink.green, ink.blue)
+            if len(run) == 1:
+                dot(*run[0], 1.9)
+                return
+            cr.move_to(*run[0])
+            for x, y in run[1:]:
+                cr.line_to(x, y)
+            line = cr.copy_path()
+            cr.line_to(run[-1][0], bottom)
+            cr.line_to(run[0][0], bottom)
+            cr.close_path()
+            cr.set_source(fill)
+            cr.fill()
+            cr.append_path(line)
+            cr.set_source_rgb(ink.red, ink.green, ink.blue)
+            cr.set_line_width(1.8)
+            cr.stroke()
+
+        def y_of(point):
+            return bottom - (bottom - top) * point["seconds"] / self.upper
+
+        fill = cairo.LinearGradient(0, top, 0, bottom)
+        fill.add_color_stop_rgba(0, ink.red, ink.green, ink.blue, .20)
+        fill.add_color_stop_rgba(1, ink.red, ink.green, ink.blue, .025)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_source_rgba(grid.red, grid.green, grid.blue, .18)
+        cr.set_line_width(1)
+        cr.set_dash([2, 4])
+        for y in (top, (top + bottom) / 2, bottom):
+            cr.move_to(6, int(y) + .5)
+            cr.line_to(width - 6, int(y) + .5)
+        cr.stroke()
+        cr.set_dash([])
+        run = []
+        prev = None
+        for point in self.points:
+            x = self.x(point["ts"])
+            if (point["seconds"] is None or prev is not None and
+                    (point.get("node") != prev.get("node") or point["ts"] - prev["ts"] > MAX_LINE_GAP)):
+                draw_run(run)
+                run = []
+            if point["seconds"] is None:
+                y = bottom + 5
+                cr.set_source_rgb(warning.red, warning.green, warning.blue)
+                cr.set_line_width(1.5)
+                cr.move_to(x, y - 2.6)
+                cr.line_to(x + 2.6, y)
+                cr.line_to(x, y + 2.6)
+                cr.line_to(x - 2.6, y)
+                cr.close_path()
+                cr.stroke()
+            else:
+                run.append((x, y_of(point)))
+            prev = point
+        draw_run(run)
+
+        hover = self.nearest(self.pointer_x)
+        point = hover or self.points[-1]
+        x = self.x(point["ts"])
+        if hover is not None:
+            cr.set_source_rgba(grid.red, grid.green, grid.blue, .4)
+            cr.set_line_width(1)
+            cr.move_to(x, top)
+            cr.line_to(x, bottom)
+            cr.stroke()
+        if point["seconds"] is not None:
+            y = y_of(point)
+            cr.set_source_rgba(ink.red, ink.green, ink.blue, .17)
+            dot(x, y, 5)
+            cr.set_source_rgb(ink.red, ink.green, ink.blue)
+            dot(x, y, 2.6)
+        return False
+
+
+class TrendTile(Gtk.Box):
+    def __init__(self, key, logo):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        style(self, "trend-tile")
+        style(self, "trend-" + key)
+        self.info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.pack_start(self.info, False, False, 0)
+        head = Gtk.Box(spacing=6)
+        head.pack_start(Gtk.Image.new_from_pixbuf(logo), False, False, 0)
+        head.pack_start(text(SERVICE_NAMES[key], "trend-service"), False, False, 0)
+        self.stamp = text("", "trend-stamp")
+        head.pack_end(self.stamp, False, False, 0)
+        self.info.pack_start(head, False, False, 0)
+        reading = Gtk.Box(spacing=4)
+        self.value = text("", "trend-reading")
+        self.unit = text("", "trend-unit")
+        reading.set_size_request(-1, 35)
+        reading.set_tooltip_text("最近一次主线复核中，两个入口的最慢响应耗时。")
+        for label in (self.value, self.unit):
+            label.set_valign(Gtk.Align.BASELINE)
+            reading.pack_start(label, False, False, 0)
+        self.info.pack_start(reading, False, False, 0)
+        self.plot = TrendPlot(key)
+        self.pack_start(self.plot, True, True, 0)
+
+    def update(self, points, now, upper):
+        latest = points[-1] if points else None
+        seconds = latest["seconds"] if latest else None
+        stamp = time.strftime("%H:%M", time.localtime(latest["ts"])) if latest else ""
+        self.stamp.set_text(stamp)
+        self.stamp.set_tooltip_text("最近复核 " + stamp if stamp else None)
+        ctx = self.value.get_style_context()
+        if seconds is None:
+            ctx.add_class("trend-missing")
+            value = "探测失败" if latest else "暂无复核"
+        else:
+            ctx.remove_class("trend-missing")
+            value = f"{seconds:.2f}"
+        if latest and seconds is None:
+            ctx.add_class("trend-failed")
+        else:
+            ctx.remove_class("trend-failed")
+        self.value.set_text(value)
+        self.unit.set_text("秒" if seconds is not None else "")
+        self.plot.points, self.plot.end, self.plot.upper = points, now, upper
+        self.plot.queue_draw()
+
+
+class ResponseTrend(Gtk.Box):
+    def __init__(self, icons):
+        super().__init__(spacing=10, homogeneous=True)
+        self.tiles = {}
+        for key, preset in PRESETS.items():
+            tile = TrendTile(key, icons(preset, 19))
+            self.tiles[key] = tile
+            self.pack_start(tile, True, True, 0)
+
+    def set_wide(self, wide):
+        self.set_orientation(Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL)
+        for tile in self.tiles.values():
+            tile.set_orientation(Gtk.Orientation.VERTICAL if wide else Gtk.Orientation.HORIZONTAL)
+            tile.info.set_size_request(-1 if wide else 146, -1)
 
     def update(self, reports, now):
-        series = {}
-        for key, report in reports.items():
-            points = report.get("trend", [])
-            series[key] = [p for p in points if 0 <= now - p["ts"] <= 3600]
-        self.series = series
-        self.queue_draw()
-        return sum(map(len,series.values()))
-
-    def draw_trend(self, widget, cr):
-        width, height = self.get_allocated_width(), self.get_allocated_height()
-        left, right, top, bottom = 46, width - 8, 9, height - 23
-        if right <= left or bottom <= top:
-            return False
-        values = [p["seconds"] for points in self.series.values() for p in points if p["seconds"] is not None]
-        upper = max(2, math.ceil(max(values, default=1)/2)*2)
-        ctx = self.get_style_context()
-        _, ink = ctx.lookup_color("route_secondary")
-        _, line = ctx.lookup_color("route_line")
-        cr.set_font_size(10)
-        for fraction in (0, .5, 1):
-            y = bottom - fraction*(bottom-top)
-            cr.set_source_rgb(line.red,line.green,line.blue)
-            cr.set_line_width(1)
-            cr.move_to(left,y); cr.line_to(right,y); cr.stroke()
-            cr.set_source_rgb(ink.red,ink.green,ink.blue)
-            cr.move_to(2,y+4); cr.show_text(f"{upper*fraction:g} s")
-        now = time.time()
-        for offset in (0,1800,3600):
-            x = right - offset/3600*(right-left)
-            cr.move_to(max(left,min(right-31,x-12)),height-4)
-            cr.show_text(time.strftime("%H:%M",time.localtime(now-offset)))
-        for key, points in self.series.items():
-            color = COLORS[key].lstrip("#")
-            cr.set_source_rgb(*(int(color[i:i+2],16)/255 for i in (0,2,4)))
-            prev = None
-            cr.set_line_width(2)
-            for pt in points:
-                x = max(left,min(right, right-(now-pt["ts"])/3600*(right-left)))
-                if pt["seconds"] is None:
-                    for delta in (-3,3):
-                        cr.move_to(x-3,top+4+delta);cr.line_to(x+3,top+4-delta);cr.stroke()
-                    prev = None
-                    continue
-                y = bottom - pt["seconds"]/upper*(bottom-top)
-                if prev and pt["ts"]-prev[2] <= 900 and pt.get("node")==prev[3]:
-                    cr.move_to(prev[0],prev[1]);cr.line_to(x,y);cr.stroke()
-                cr.arc(x,y,2.7,0,2*math.pi);cr.fill()
-                prev = (x,y,pt["ts"],pt.get("node"))
-        return False
+        series = {key: trend_samples(reports.get(key, {}), now) for key in self.tiles}
+        values = [p["seconds"] for points in series.values() for p in points]
+        upper = max(1, math.ceil(max((v for v in values if v is not None), default=1)))
+        for key, points in series.items():
+            self.tiles[key].update(points, now, upper)
+        return len(values), values.count(None), upper
 
 
 class HomeView:
@@ -124,16 +298,15 @@ class HomeView:
         box = card()
         header = Gtk.Box(spacing=12)
         header.pack_start(text("主线响应趋势","route-title"),True,True,0)
-        for key, preset in PRESETS.items():
-            legend = Gtk.Label()
-            legend.set_markup(f'<span foreground="{COLORS[key]}">●</span> {preset.title}')
-            header.pack_start(legend,False,False,0)
-        box.pack_start(header,False,False,0)
-        self.trend = ResponseTrend()
-        self.trend.set_no_show_all(True)
-        box.pack_start(self.trend,False,False,0)
         self.trend_status = text("", "route-kicker")
-        box.pack_start(self.trend_status,False,False,0)
+        header.pack_end(self.trend_status, False, False, 0)
+        box.pack_start(header, False, False, 0)
+        self.trend = ResponseTrend(icons)
+        self.trend.show_all()
+        self.trend.set_no_show_all(True)
+        box.pack_start(self.trend, False, False, 0)
+        self.trend_scale = text("", "route-kicker")
+        box.pack_start(self.trend_scale, False, False, 0)
         body.pack_start(box,False,False,0)
         history = card()
         history.pack_start(text("最近换线", "route-title"),False,False,0)
@@ -145,6 +318,7 @@ class HomeView:
         direction = Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL
         self.services.set_orientation(direction)
         self.tools.set_orientation(direction)
+        self.trend.set_wide(wide)
 
     def sync(self, reports, source, scheduled, automatic, job, active):
         now = time.time()
@@ -162,10 +336,19 @@ class HomeView:
             change = report.get("last_change")
             if change and (not latest or change["ts"] > latest[1]["ts"]):
                 latest = key, change
-        count = self.trend.update(reports,now)
+        count, failures, upper = self.trend.update(reports, now)
         self.trend.set_visible(bool(count))
-        self.trend_status.set_text(f"最近 1 小时 · {count} 次复核 · × 表示探测失败" if count else
-                                   "最近 1 小时暂无趋势记录。下一次线路复核后开始显示。")
+        self.trend_status.set_text(f"近 1 小时  ·  {count} 次复核" if count else "近 1 小时")
+        if count:
+            notes = []
+            if count > failures:
+                notes.append(f"统一刻度  0–{upper} 秒")
+            if failures:
+                notes.append(f"◇  {failures} 次探测失败")
+            scale = "     ".join(notes)
+        else:
+            scale = "暂无趋势记录，下一次主线复核后显示。"
+        self.trend_scale.set_text(scale)
         self.source.set_text(source)
         status = "定时检测已开启" if scheduled else "手动检测"
         status += " · " + ("允许自动换线" if automatic else "仅检测")

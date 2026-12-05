@@ -1,3 +1,8 @@
+@define-color route_hover_wash alpha(@route_blue,.085);
+@define-color route_hover_edge alpha(@route_blue,.42);
+@define-color route_hover_surface mix(@route_surface,@route_blue,.075);
+@define-color route_hover_selected mix(@route_selected,@route_blue,.10);
+
 .route-shell {
   background-color: @route_canvas;
   color: @route_ink;
@@ -15,6 +20,14 @@
 }
 .route-brand { font-size: 15px; font-weight: 600; color: @route_ink; }
 .route-shell button { text-shadow: none; }
+
+/* Paint-only transitions keep controls stationary while the pointer crosses them. */
+button.route-nav-row, button.route-primary, button.route-secondary, button.settings-link,
+.route-targets button, .settings-segments button, .route-shell stackswitcher button,
+.route-shell combobox button, .route-shell switch, .route-shell entry {
+  transition: background-color 150ms ease-out, color 120ms ease-out,
+              border-color 150ms ease-out, box-shadow 150ms ease-out;
+}
 button.route-primary {
   min-height: 28px;
   background-image: none;
@@ -26,8 +39,13 @@ button.route-primary {
   font-weight: 600;
   box-shadow: 0 1px 2px alpha(black,0.09);
 }
-button.route-primary:hover { background-color: shade(@route_primary,1.08); }
-button.route-primary:active { background-color: @route_pressed; }
+button.route-primary:hover:not(:disabled) {
+  background-color: mix(@route_primary,@route_pressed,.35);
+  box-shadow: 0 2px 5px alpha(@route_primary,.28);
+}
+button.route-primary:active:not(:disabled) {
+  background-color: @route_pressed; box-shadow: inset 0 1px 2px alpha(black,.18);
+}
 button.route-primary:disabled {
   color: @route_secondary; background-color: @route_inset; border-color: @route_line; box-shadow: none;
 }
@@ -35,7 +53,13 @@ button.route-secondary {
   min-height: 25px; color: @route_blue; background: @route_surface; border: 1px solid @route_stroke;
   border-radius: 7px; padding: 2px 9px; box-shadow: 0 1px 1px alpha(black,0.035);
 }
-button.route-secondary:hover { background: @route_inset; }
+button.route-secondary:hover:not(:disabled) {
+  background-color: @route_hover_surface; border-color: @route_hover_edge;
+  box-shadow: 0 2px 4px alpha(@route_blue,.12);
+}
+button.route-secondary:active:not(:disabled) {
+  background-color: @route_selected; box-shadow: inset 0 1px 2px alpha(@route_blue,.14);
+}
 .route-muted { color: @route_muted; }
 .route-kicker { font-size: 12px; color: @route_secondary; }
 .route-page-title { color: @route_ink; font-weight: 700; font-size: 28px; }
@@ -51,7 +75,7 @@ button.route-secondary:hover { background: @route_inset; }
   background: transparent; color: @route_muted; border: 1px solid transparent; border-radius: 7px;
   padding: 3px 12px; box-shadow: none; font-weight: 500; min-height: 23px;
 }
-.route-targets button:hover { color: @route_ink; background: alpha(@route_surface,0.45); }
+.route-targets button:hover:not(:checked):not(:disabled) { color: @route_blue; background-color: @route_hover_surface; }
 .route-targets button:checked {
   color: @route_ink; background: @route_segment_on; border-color: alpha(black,0.06);
   box-shadow: 0 1px 3px alpha(black,0.13); font-weight: 600;
@@ -62,18 +86,20 @@ button.route-secondary:hover { background: @route_inset; }
 }
 .route-hero separator,.route-card separator { min-height: 1px; min-width: 1px; background: @route_line; }
 .route-section-head { border-bottom: 1px solid @route_line; padding: 12px 16px; }
-.route-table.view {
+.route-shell treeview.view {
   color: @route_ink; background: @route_surface; border: 0; outline-color: @route_blue;
 }
-.route-table.view:selected, .route-table.view:selected:focus {
+.route-shell treeview.view:hover { background-color: @route_hover_surface; }
+.route-shell treeview.view:selected, .route-shell treeview.view:selected:focus {
   color: @route_sel_ink; background: @route_selected;
 }
-.route-table.view header button {
+.route-shell treeview.view:selected:hover { color: @route_sel_ink; background-color: @route_hover_selected; }
+.route-shell treeview.view header button {
   color: @route_secondary; background: @route_toolbar; border: 0; border-radius: 0;
   border-bottom: 1px solid @route_line; box-shadow: none; font-size: 12px;
   font-weight: 500; padding: 5px 8px;
 }
-.route-table.view header button:hover { background: @route_inset; color: @route_ink; }
+.route-table.view header button:hover:not(:disabled) { background-color: @route_hover_surface; color: @route_blue; }
 .route-note { border-top: 1px solid @route_line; padding: 8px 14px; color: @route_muted; font-size: 12px; }
 .route-warning, .route-detail-notice { color: @route_warning; background: @route_warn_bg; padding: 8px 12px; border-radius: 8px; }
 .route-progress text { color: @route_ink; font-weight: 600; font-size: 14px; }
@@ -82,12 +108,30 @@ button.route-secondary:hover { background: @route_inset; }
 .route-shell scrollbar { background: transparent; border: 0; }
 .route-shell scrollbar slider { min-width: 5px; min-height: 5px; background: alpha(@route_muted,0.38); border-radius: 12px; }
 /* Inset source list and metric groups. All hues follow the app's semantic palette. */
-.route-nav-row {
+button.route-nav-row {
   color: @route_ink; background: transparent; border: 0; border-radius: 9px;
-  padding: 7px 9px; box-shadow: none; font-size: 13px; font-weight: 500;
+  padding: 9px 8px; min-height: 27px; font-size: 13px; font-weight: 500;
+  box-shadow: none;
 }
-.route-nav-row:hover { background: alpha(@route_ink,.055); }
-.route-nav-row:checked { color: @route_sel_ink; background: @route_selected; font-weight: 600; }
+button.route-nav-row:hover:not(:disabled), .inactive-targets button.route-nav-row:checked:hover:not(:disabled) {
+  color: @route_blue; background-color: @route_hover_wash;
+}
+button.route-nav-row:checked, button.route-nav-row.active-section {
+  color: @route_sel_ink; background-color: @route_selected;
+  font-weight: 600;
+}
+button.route-nav-row:checked:hover:not(:disabled), button.route-nav-row.active-section:hover:not(:disabled) {
+  color: @route_sel_ink; background-color: @route_hover_selected;
+}
+.inactive-targets button.route-nav-row:checked {
+  color: @route_ink; background-color: transparent;
+}
+button.route-nav-row image {
+  -gtk-icon-transform: scale(1);
+  transition: -gtk-icon-transform 150ms ease-out;
+}
+button.route-nav-row:hover:not(:disabled) image { -gtk-icon-transform: scale(1.07); }
+button.route-nav-row:active:not(:disabled) image { -gtk-icon-transform: scale(.98); }
 .route-nav-caption { color: @route_secondary; font-size: 12px; font-weight: 600; }
 .route-icon-tile { background: @route_selected; color: @route_blue; border-radius: 9px; padding: 6px; }
 .route-shell button:focus { outline-color: @route_blue; outline-offset: 1px; }
@@ -95,10 +139,7 @@ button.route-secondary:hover { background: @route_inset; }
 
 /* Workspaces share the same navigation and a small set of surface colors. */
 .route-sidebar { padding-top: 8px; }
-.route-nav-row { padding: 9px 8px; min-height: 27px; }
 .route-sidebar separator { min-height: 1px; background-color: @route_stroke; }
-button.active-section { color: @route_sel_ink; background: @route_selected; }
-.inactive-targets button:checked { color: @route_ink; background: transparent; }
 .panel-pad {
   background-color: @route_surface; color: @route_ink; border: 1px solid @route_stroke;
   border-radius: 13px; padding: 15px 16px;
@@ -123,7 +164,7 @@ button.route-secondary:disabled { color: @route_secondary; background: @route_in
 .settings-heading { color: @route_ink; font-size: 15px; font-weight: 700; padding: 11px 4px 9px; }
 .settings-row { padding: 6px 5px; min-height: 32px; color: @route_ink; }
 button.settings-link { background: transparent; border: 0; border-radius: 6px; box-shadow: none; font-weight: normal; }
-button.settings-link:hover { background: @route_hover; }
+button.settings-link:hover:not(:disabled) { color: @route_blue; background-color: @route_hover_wash; }
 .settings-row switch { min-width: 36px; min-height: 20px; }
 .settings-row switch:checked { background: @route_primary; border-color: @route_primary; }
 .settings-row combobox button { min-height: 23px; border-radius: 5px; padding: 1px 8px; }
@@ -131,6 +172,26 @@ button.settings-link:hover { background: @route_hover; }
 .settings-segments button { padding: 3px 8px; min-height: 20px; background: @route_surface; color: @route_blue; border: 1px solid alpha(@route_blue,.35); border-radius: 0; box-shadow: none; font-size: 12px; }
 .settings-segments button:first-child { border-radius: 5px 0 0 5px; }
 .settings-segments button:last-child { border-radius: 0 5px 5px 0; }
+.settings-segments button:hover:not(:checked):not(:disabled),
+.route-shell stackswitcher button:hover:not(:checked):not(:disabled) {
+  background-image: none; background-color: @route_hover_surface; color: @route_blue;
+}
 .settings-segments button:checked { background: @route_primary; color: white; }
 
 .home-primary { font-weight: 600; font-size: 17px; color: @route_ink; }
+
+.route-shell switch:hover:not(:disabled), .route-shell combobox button:hover:not(:disabled) {
+  border-color: @route_hover_edge; box-shadow: 0 0 0 2px alpha(@route_blue,.11);
+}
+.route-shell entry:hover:not(:focus):not(:disabled) { border-color: @route_hover_edge; }
+
+.trend-tile { border-radius: 10px; padding: 11px 12px 6px; }
+.trend-gemini { background-color: mix(@route_surface,@route_trend_gemini,.06); }
+.trend-claude { background-color: mix(@route_surface,@route_trend_claude,.06); }
+.trend-openai { background-color: mix(@route_surface,@route_trend_openai,.06); }
+.trend-service { color: @route_ink; font-size: 13px; font-weight: 600; }
+.trend-stamp { color: @route_secondary; font-size: 11px; }
+.trend-reading { color: @route_ink; font-size: 25px; font-weight: 600; }
+.trend-reading.trend-missing { color: @route_muted; font-size: 16px; }
+.trend-reading.trend-failed { color: @route_warning; }
+.trend-unit { color: @route_muted; font-size: 12px; }

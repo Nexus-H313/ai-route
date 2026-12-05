@@ -1,5 +1,6 @@
 """Manage only the GNOME proxy keys this application owns."""
 import json
+import os
 
 from gi.repository import Gio, GLib
 
@@ -7,6 +8,7 @@ import subscription
 from control import ControlError
 
 BACKUP = "desktop-proxy.json"
+OPT_OUT = "desktop-proxy-opt-out.json"
 
 
 def target():
@@ -106,6 +108,26 @@ def enable():
     if desktop.read(applied) != applied:
         raise ControlError("桌面未确认系统代理变更。")
     return "已接管 GNOME 系统代理。"
+
+
+def on_first_source():
+    if "gnome" not in os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":"):
+        return ""
+    if (subscription.directory() / OPT_OUT).exists() or backup():
+        return ""
+    if Desktop().read(["mode"])["mode"] != "none":
+        return "已保留桌面现有的系统代理设置。"
+    return enable()
+
+
+def set_enabled(enabled):
+    if enabled:
+        message = enable()
+        (subscription.directory() / OPT_OUT).unlink(missing_ok=True)
+    else:
+        message = restore()
+        subscription.write_private(OPT_OUT, True)
+    return message
 
 
 def sync_port():

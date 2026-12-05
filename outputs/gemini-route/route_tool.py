@@ -1017,10 +1017,8 @@ def desktop_operation(action, preset=None):
         return {"on":"已接管 GNOME 系统代理", "off":"尚未接管 GNOME 系统代理",
                 "external":"系统代理已被其他程序修改"}[system_proxy.status()]
     with scan_lock(wait=True):
-        if action == "on":
-            return system_proxy.enable()
-        if action == "off":
-            return system_proxy.restore()
+        if action in ("on", "off"):
+            return system_proxy.set_enabled(action == "on")
         if action == "follow":
             subscription.set_general_follow(preset)
             return f"非大陆流量已跟随 {PRESETS[preset].title} 的当前线路。"
@@ -1136,6 +1134,14 @@ def change_source(action, url=None, label=None):
                        f" · 跳过 {doc['skipped']} 项。本地代理 127.0.0.1:{subscription.proxy_port()}")
             if warning:
                 message += " · " + warning
+            if not previous:
+                import system_proxy
+                try:
+                    desktop_message = system_proxy.on_first_source()
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, system_proxy.GLib.Error):
+                    desktop_message = "订阅已保存，系统代理设置未完成，可在「本地代理」重试。"
+                if desktop_message:
+                    message += " · " + desktop_message
         else:
             message = "已移除独立订阅。" + control.source_prompt()
         with settings_lock():

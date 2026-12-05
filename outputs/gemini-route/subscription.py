@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import socket
 import stat
 import subprocess
@@ -34,7 +33,8 @@ GROUP = "AI-ROUTE"
 # Keep the legacy Gemini group name so its persisted choice survives upgrades.
 GROUPS = {"gemini": GROUP, "claude": "AI-ROUTE-CLAUDE", "openai": "AI-ROUTE-GPT"}
 SERVICE_DOMAINS = {
-    "gemini": ("gemini.google.com", "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
+    "gemini": ("gemini.google.com", "antigravity.google", "antigravity.google.com", "accounts.google.com",
+               "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
                "jetski-webchannel.googleapis.com", "oauth2.googleapis.com", "aicode.googleapis.com",
                "generativelanguage.googleapis.com"),
     "claude": ("claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com"),
@@ -455,10 +455,11 @@ def serve():
 def confirm_listener(pid):
     # Mihomo can keep its controller running even if another program wins the
     # bind race. Let systemd retry startup unless this very core owns the listener.
-    port = proxy_port()
-    expected = f"127.0.0.1:{port}"
     required = {"tcp", "udp"} if engine_state()["name"] == "mihomo" else {"tcp"}
     for _ in range(40):
+        # ExecStartPost can run before the main process publishes its chosen port.
+        port = proxy_port()
+        expected = f"127.0.0.1:{port}"
         result = subprocess.run(["ss", "-Hlnptu4", f"sport = :{port}"], capture_output=True,
                                 text=True, check=True, timeout=2)
         owned = {line.split()[0] for line in result.stdout.splitlines()
@@ -823,23 +824,6 @@ def remove_source(label=None):
         return apply_pool(old, pool(old["id"], remaining))
     deactivate()
     return {}
-
-
-def launch_antigravity():
-    executable = shutil.which("antigravity")
-    if not executable:
-        raise control.ControlError("找不到本机 Antigravity 启动程序。")
-    if not enabled():
-        raise control.ControlError("请先导入订阅。")
-    wait_ready()
-    env = os.environ.copy()
-    proxy = f"http://127.0.0.1:{proxy_port()}"
-    for key in ("http_proxy", "https_proxy", "all_proxy"):
-        env[key] = env[key.upper()] = proxy
-    bypass = ["localhost", "127.0.0.1", "::1"]
-    env["NO_PROXY"] = env["no_proxy"] = ",".join(bypass)
-    subprocess.Popen([executable, "--proxy-server=" + proxy], env=env, start_new_session=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def deactivate():

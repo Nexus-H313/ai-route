@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import gi
 gi.require_version("Gtk","3.0")
 from gi.repository import Gio, GLib, Gtk
@@ -125,6 +125,35 @@ class WorkspaceNavigation(unittest.TestCase):
         self.w.open_service("openai")
         self.assertEqual(self.w.stack.get_visible_child_name(),"overview")
         self.assertEqual(self.w.target.get_active_id(),"openai")
+        self.start.assert_not_called()
+
+    def test_trend_tiles_share_scale_and_keep_failed_and_missing_readings_distinct(self):
+        self.w.navigate("home")
+        home = self.w.home
+        now = time.time()
+        latest = {"ts":now-5, "node":"当前线路", "seconds":None}
+        reports = {
+            "gemini":{"trend":[latest, {"ts":now-65, "node":"原线路", "seconds":2.7}]},
+            "claude":{"trend":[{"ts":now-2, "seconds":.34}]},
+            "openai":{"trend":[{"ts":now-3700, "seconds":22}]},
+        }
+        home.sync(reports, "", False, False, {}, True)
+        drain()
+        gemini, claude, gpt = (home.trend.tiles[key] for key in ("gemini", "claude", "openai"))
+        self.assertEqual([t.value.get_text() for t in (gemini, claude, gpt)], ["探测失败", "0.34", "暂无复核"])
+        self.assertEqual({t.plot.upper for t in (gemini, claude, gpt)}, {3})
+        self.assertIn("1 次探测失败", home.trend_scale.get_text())
+        tip = Mock()
+        self.assertTrue(gemini.plot.tooltip(None, gemini.plot.x(latest["ts"]), 0, False, tip))
+        self.assertIn("当前线路", tip.set_text.call_args.args[0])
+        self.assertIn("探测失败", tip.set_text.call_args.args[0])
+        self.assertFalse(gpt.plot.tooltip(None, 0, 0, True, tip))
+        home.set_wide(False)
+        self.assertEqual(home.trend.get_orientation(), Gtk.Orientation.VERTICAL)
+        home.sync({"gemini":{"trend":[latest]}}, "", False, False, {}, True)
+        self.assertNotIn("统一刻度", home.trend_scale.get_text())
+        home.sync({}, "", False, False, {}, True)
+        self.assertFalse(home.trend.get_visible())
         self.start.assert_not_called()
 
     def test_scan_button_acknowledges_click_and_displays_first_result(self):
@@ -342,9 +371,70 @@ class WorkspaceNavigation(unittest.TestCase):
             run.assert_called_once_with("compare","openai","A")
         self.assertEqual(view.core_result.get_text(),"两个内核完成复测")
 
-    def test_copy_launch_disabled_without_running_proxy(self):
+    def test_proxy_node_search_is_bounded_and_only_commits_the_chosen_node(self):
+        labels = [f"日本-{i:03d}" for i in range(150)] + ["新加坡-"+"很长的名称"*30]
+        nodes = [dict(name=n,type="http",server="192.0.2.1",port=8000) for n in labels]
+        sources = [dict(id="1",url="https://example.invalid",label="测试",updated=time.time(),prefix=False,nodes=nodes)]
+        subscription.save(subscription.pool("1", sources))
+        self.w.navigate("proxy")
+        picker = self.w.management.core_node
+        drain()
+        before = picker.get_allocated_width()
+        picker.clicked()
+        drain()
+        self.assertTrue(picker.menu.get_mapped())
+        self.assertLess(picker.menu.get_allocated_height(), 350)
+        self.assertLess(picker.menu.get_allocated_width(), 360)
+        self.assertTrue(picker.search.is_focus())
+        picker.search.set_text("不存在")
+        self.assertEqual(len(picker.matches), 0)
+        self.assertTrue(picker.empty.get_visible())
+        self.assertFalse(picker.scroll.get_visible())
+        picker.search.set_text("新加坡")
+        self.assertTrue(picker.search.is_focus())
+        self.assertEqual(len(picker.matches), 1)
+        self.assertEqual(picker.get_active_id(), "")
+        picker.search.emit("activate")
+        drain()
+        self.assertFalse(picker.menu.get_mapped())
+        self.assertEqual(picker.get_active_id(), labels[-1])
+        self.assertEqual(picker.get_allocated_width(), before)
+        picker.clicked()
+        drain()
+        self.assertEqual(picker.search.get_text(), "")
+        picker.search.set_text("日本-020")
+        picker.search.emit("stop-search")
+        drain()
+        self.assertEqual(picker.get_active_id(), labels[-1])
+        picker.set_nodes(reversed(labels))
+        self.assertEqual(picker.get_active_id(), labels[-1])
+        picker.set_nodes(labels[:-1])
+        self.assertEqual(picker.get_active_id(), "")
+
+    def test_proxy_columns_reflow_and_keep_copy_next_to_address(self):
+        self.w.navigate("proxy")
+        view = self.w.management
+        for width,wide in ((1160, True),(690,False),(1160,True)):
+            self.w.resize(width,700)
+            drain()
+            columns = view.proxy_columns
+            left,right = columns.get_children()
+            lx,ly = left.translate_coordinates(self.w,0,0)
+            rx,ry = right.translate_coordinates(self.w,0,0)
+            if wide:
+                self.assertEqual(ly,ry)
+                self.assertGreater(rx,lx)
+            else:
+                self.assertEqual(lx,rx)
+                self.assertGreater(ry,ly)
+            self.assertLessEqual(columns.get_allocated_width(), min(1020,view.proxy_page.get_allocated_width()))
+            x,_ = view.address.translate_coordinates(self.w,0,0)
+            bx,_ = view.copy.translate_coordinates(self.w,0,0)
+            self.assertLessEqual(bx-x-view.address.get_allocated_width(), 16)
+
+    def test_copy_disabled_without_running_proxy(self):
         self.w.nav_buttons["proxy"].clicked()
-        self.assertFalse(self.w.management.launch.get_sensitive())
+        self.assertFalse(self.w.management.copy.get_sensitive())
         self.assertEqual(self.w.management.address.get_text(),"127.0.0.1:8899")
 
 

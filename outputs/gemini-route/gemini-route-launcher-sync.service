@@ -1,0 +1,5 @@
+[Unit]
+Description=Synchronize the Antigravity desktop launcher with ai-route
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/desktop_client.py" sync

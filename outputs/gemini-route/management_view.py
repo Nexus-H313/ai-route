@@ -1,7 +1,7 @@
 """Always accessible subscription and application proxy pages for the desktop window."""
 
 from datetime import date
-from gi.repository import Gdk, Gtk, Pango
+from gi.repository import Gdk, GLib, GObject, Gtk, Pango
 
 import control
 
@@ -66,17 +66,160 @@ def card():
     return style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14), "panel-pad")
 
 
-def page(title):
+def page(title, body_type=Gtk.Box):
     scroll = Gtk.ScrolledWindow()
     scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, border_width=20)
+    body = body_type(orientation=Gtk.Orientation.VERTICAL, spacing=16, border_width=20)
     body.pack_start(text(title, "route-page-title"), False, False, 0)
     scroll.add(body)
     return scroll, body
 
 
+class ProxyContent(Gtk.Box):
+    def do_get_preferred_width(self):
+        # Request the single-column minimum even when resizing from a wide layout.
+        minimum, _ = Gtk.Box.do_get_preferred_width(self)
+        return min(minimum, 380), 1020
+
+
+class NodePicker(Gtk.MenuButton):
+    __gsignals__ = {"changed": (GObject.SignalFlags.RUN_LAST, None, ())}
+
+    def __init__(self):
+        super().__init__()
+        self.names = ()
+        self.node = ""
+        self.caption = Gtk.Label(label="当前节点", xalign=0)
+        self.caption.set_ellipsize(Pango.EllipsizeMode.END)
+        self.caption.set_max_width_chars(16)
+        self.caption.set_width_chars(16)
+        contents = Gtk.Box(spacing=8)
+        contents.pack_start(self.caption, True, True, 0)
+        contents.pack_end(Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU), False, False, 0)
+        self.add(contents)
+        self.get_accessible().set_name("内核复测节点")
+
+        self.menu = Gtk.Popover()
+        self.menu.set_position(Gtk.PositionType.BOTTOM)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, border_width=8)
+        self.search = Gtk.SearchEntry(placeholder_text="搜索节点名称")
+        self.search.get_accessible().set_name("搜索复测节点")
+        box.pack_start(self.search, False, False, 0)
+        self.store = Gtk.ListStore(str, str)
+        self.store.append(("", "当前节点"))
+        self.matches = self.store.filter_new()
+        self.query = ""
+        self.matches.set_visible_func(lambda model, row, _: self.query in model[row][1].casefold())
+        self.list = Gtk.TreeView(model=self.matches, headers_visible=False, enable_search=False)
+        self.list.get_accessible().set_name("复测节点列表")
+        cell = Gtk.CellRendererText(xpad=8, ypad=6, ellipsize=Pango.EllipsizeMode.END)
+        column = Gtk.TreeViewColumn("节点", cell, text=1)
+        column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+        column.set_expand(True)
+        self.list.append_column(column)
+        self.list.set_activate_on_single_click(True)
+        self.list.connect("row-activated", lambda _, path, col: self.choose(path))
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_propagate_natural_height(True)
+        self.scroll.set_max_content_height(224)
+        self.scroll.add(self.list)
+        box.pack_start(self.scroll, True, True, 0)
+        self.empty = text("没有匹配的节点", "route-kicker")
+        self.empty.set_margin_top(8)
+        self.empty.set_margin_bottom(8)
+        box.pack_start(self.empty, False, False, 0)
+        self.menu.add(box)
+        box.show_all()
+        self.empty.hide()
+        self.set_popover(self.menu)
+        self.menu.connect("show", self.opened)
+        self.search.connect("changed", self.filter_nodes)
+        self.search.connect("activate", self.choose_from_search)
+        self.search.connect("key-press-event", self.search_key)
+        self.search.connect("stop-search", lambda *_: self.menu.popdown())
+
+    def get_active_id(self):
+        return self.node
+
+    def set_active_id(self, node):
+        if node and node not in self.names:
+            return False
+        if node != self.node:
+            self.node = node
+            self.caption.set_text(node or "当前节点")
+            self.set_tooltip_text(node or "使用所选服务的当前节点")
+            self.emit("changed")
+        return True
+
+    def set_nodes(self, names):
+        names = tuple(names)
+        if names == self.names:
+            return
+        self.names = names
+        self.store.clear()
+        self.store.append(("", "当前节点"))
+        for name in names:
+            self.store.append((name, name))
+        if self.node not in names:
+            self.set_active_id("")
+        self.select_match(self.node)
+
+    def select_match(self, node):
+        row = next((row for row in self.matches if row[0] == node), None)
+        if row is None and len(self.matches):
+            row = self.matches[0]
+        self.scroll.set_visible(row is not None)
+        self.empty.set_visible(row is None)
+        if row is not None:
+            path = row.path
+            self.list.set_cursor(path)
+            self.list.scroll_to_cell(path, None, True, .5, 0)
+
+    def opened(self, *_):
+        top = self.get_toplevel()
+        self.scroll.set_max_content_height(max(80, min(224, top.get_allocated_height() // 3)))
+        self.menu.get_child().set_size_request(min(304, max(140, top.get_allocated_width()-64)), -1)
+        self.search.set_text("")
+        self.select_match(self.node)
+        GLib.idle_add(self.focus_search)
+
+    def focus_search(self):
+        if self.menu.get_mapped():
+            self.search.grab_focus()
+        return False
+
+    def filter_nodes(self, *_):
+        self.query = self.search.get_text().strip().casefold()
+        self.matches.refilter()
+        self.select_match(self.node)
+
+    def choose(self, path):
+        self.set_active_id(self.matches[path][0])
+        self.menu.popdown()
+
+    def choose_from_search(self, *_):
+        model, row = self.list.get_selection().get_selected()
+        if row is not None:
+            self.choose(model.get_path(row))
+
+    def search_key(self, _, event):
+        if event.keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down) and len(self.matches):
+            self.list.grab_focus()
+            return True
+        return False
+
+
+def feedback_label():
+    label = text("", "route-muted")
+    label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    label.set_no_show_all(True)
+    label.connect("notify::label", lambda widget, _: widget.set_visible(bool(widget.get_text())))
+    return label
+
+
 class ManagementView:
-    def __init__(self, change_source, remove_source, launch, go_sources, core_action, desktop_action):
+    def __init__(self, change_source, remove_source, core_action, desktop_action):
         self.change_source = change_source
         self.remove_source = remove_source
         self.busy = False
@@ -132,26 +275,42 @@ class ManagementView:
         self.count = 0
         self.sync_actions()
 
-        self.proxy_page, body = page("本地代理")
+        self.proxy_page, body = page("本地代理", ProxyContent)
+        body.set_halign(Gtk.Align.CENTER)
+        self.proxy_columns = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        body.pack_start(self.proxy_columns, False, False, 0)
+        network = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        runtime = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        for column in (network, runtime):
+            self.proxy_columns.pack_start(column, True, True, 0)
+        self.layout_idle = 0
+        self.proxy_page.connect("size-allocate", self.proxy_layout)
+        self.proxy_page.connect("destroy", self.cancel_layout)
+
         endpoint = card()
         endpoint.pack_start(text("接入地址", "route-title"), False, False, 0)
-        self.proxy_mode = text("", "route-muted")
-        endpoint.pack_start(self.proxy_mode, False, False, 0)
         address_row = Gtk.Box(spacing=12)
         self.address = text("", "route-hero-title")
         self.address.set_selectable(True)
-        address_row.pack_start(self.address, True, True, 0)
+        address_row.pack_start(self.address, False, False, 0)
         self.copy = button("复制地址", self.copy_address)
-        address_row.pack_end(self.copy, False, False, 0)
+        address_row.pack_start(self.copy, False, False, 0)
         endpoint.pack_start(address_row, False, False, 0)
-        body.pack_start(endpoint, False, False, 0)
+        self.proxy_mode = text("", "route-kicker")
+        endpoint.pack_start(self.proxy_mode, False, False, 0)
+        self.copy_feedback = feedback_label()
+        endpoint.pack_start(self.copy_feedback, False, False, 0)
+        network.pack_start(endpoint, False, False, 0)
+
         desktop = card()
         desktop.pack_start(text("系统代理与分流", "route-title"), False, False, 0)
         self.desktop_status = text("", "route-muted")
         desktop.pack_start(self.desktop_status, False, False, 0)
-        controls = Gtk.Box(spacing=8)
         self.desktop_action = button("设为系统代理", lambda *_:desktop_action(self.desktop_command))
-        controls.pack_start(self.desktop_action, False, False, 0)
+        self.desktop_action.set_halign(Gtk.Align.START)
+        desktop.pack_start(self.desktop_action, False, False, 0)
+        desktop.pack_start(Gtk.Separator(), False, False, 0)
+        controls = Gtk.Box(spacing=10)
         controls.pack_start(text("非大陆流量跟随"), False, False, 0)
         self.follow = Gtk.ComboBoxText()
         for key,label in (("openai","GPT / Codex"),("claude","Claude"),("gemini","Gemini")):
@@ -162,51 +321,65 @@ class ManagementView:
         desktop.pack_start(controls, False, False, 0)
         self.desktop_command = "on"
         self.desktop_busy = False
-        self.desktop_feedback = text("", "route-muted")
+        self.desktop_feedback = feedback_label()
         desktop.pack_start(self.desktop_feedback, False, False, 0)
-        body.pack_start(desktop, False, False, 0)
+        network.pack_start(desktop, False, False, 0)
+
         core = card()
-        self.engine_label = text("代理内核", "route-title")
-        core.pack_start(self.engine_label, False, False, 0)
-        actions = Gtk.Box(spacing=8)
+        heading = Gtk.Box(spacing=8)
+        heading.pack_start(text("代理内核", "route-title"), False, False, 0)
+        self.engine_label = text("", "route-chip")
+        heading.pack_start(self.engine_label, False, False, 0)
+        core.pack_start(heading, False, False, 0)
+        self.core_status = text("", "route-muted")
+        core.pack_start(self.core_status, False, False, 0)
         self.core_preset = Gtk.ComboBoxText()
         for key, label in (("gemini","Gemini"), ("claude","Claude"), ("openai","GPT / Codex")):
             self.core_preset.append(key, label)
         self.core_preset.set_active(0)
         self.core_preset.get_accessible().set_name("内核复测目标")
-        selectors = Gtk.Box(spacing=8)
-        self.core_node = Gtk.ComboBoxText()
-        self.core_node.get_accessible().set_name("内核复测节点")
-        selectors.pack_start(self.core_preset, False, False, 0)
-        selectors.pack_start(self.core_node, True, True, 0)
+        self.core_node = NodePicker()
+        selectors = Gtk.Box(spacing=12)
+        for title, widget in (("复测服务", self.core_preset), ("复测节点", self.core_node)):
+            field = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            field.pack_start(text(title, "route-kicker"), False, False, 0)
+            field.pack_start(widget, False, False, 0)
+            selectors.pack_start(field, False, False, 0)
         core.pack_start(selectors, False, False, 0)
+        actions = Gtk.Box(spacing=6)
         self.core_compare = button("双内核复测", lambda *_:core_action("compare"))
         self.core_use = button("手动接管", lambda *_:core_action("use"))
         self.core_restore = button("恢复 Mihomo", lambda *_:core_action("restore"))
         for widget in (self.core_compare, self.core_use, self.core_restore):
             actions.pack_start(widget, False, False, 0)
         core.pack_start(actions, False, False, 0)
-        self.core_status = text("", "route-muted")
-        core.pack_start(self.core_status, False, False, 0)
-        self.core_result = text("复测使用所选服务的当前节点。接管会重启本地代理，已有连接需要重连。", "route-muted")
+        core.pack_start(text("切换内核时，正在使用的连接需要重连。", "route-kicker"), False, False, 0)
+        self.core_result = feedback_label()
         self.core_result.set_selectable(True)
         for selector in (self.core_preset, self.core_node):
-            selector.connect("changed", lambda *_: self.core_result.set_text("请选择双内核复测。"))
+            selector.connect("changed", lambda *_: self.core_result.set_text(""))
         core.pack_start(self.core_result, False, False, 0)
-        body.pack_start(core, False, False, 0)
+        runtime.pack_start(core, False, False, 0)
         self.core_busy = False
-        apps = card()
-        apps.pack_start(text("Antigravity", "route-title"), False, False, 0)
-        self.launch_hint = text("", "route-muted")
-        apps.pack_start(self.launch_hint, False, False, 0)
-        actions = Gtk.Box(spacing=8)
-        self.launch = button("用此代理启动", launch, primary=True)
-        actions.pack_start(self.launch, False, False, 0)
-        actions.pack_start(button("管理订阅", go_sources), False, False, 0)
-        apps.pack_start(actions, False, False, 0)
-        body.pack_start(apps, False, False, 0)
-        self.proxy_feedback = text("", "route-muted")
-        body.pack_start(self.proxy_feedback, False, False, 0)
+
+    def proxy_layout(self, _, allocation):
+        wide = allocation.width >= 884
+        if wide != self.proxy_columns.get_homogeneous() and not self.layout_idle:
+            # Changing the child layout inside size-allocate leaves its old geometry
+            # on screen until another resize. Use the final viewport width next frame.
+            self.layout_idle = GLib.idle_add(self.apply_layout)
+
+    def apply_layout(self):
+        self.layout_idle = 0
+        wide = self.proxy_page.get_allocated_width() >= 884
+        self.proxy_columns.set_orientation(Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL)
+        self.proxy_columns.set_homogeneous(wide)
+        return False
+
+    def cancel_layout(self, *_):
+        if self.layout_idle:
+            GLib.source_remove(self.layout_idle)
+            self.layout_idle = 0
 
     def choose_file(self, qr):
         dialog = Gtk.FileChooserDialog(title="选择二维码图片" if qr else "选择 YAML 配置文件",
@@ -328,23 +501,14 @@ class ManagementView:
         self.sync_actions()
 
     def set_core_nodes(self, nodes):
-        previous = self.core_node.get_active_id()
-        self.core_node.remove_all()
-        self.core_node.append("", "当前节点")
-        for node in nodes:
-            self.core_node.append(node["name"], node["name"])
-        if not previous or not self.core_node.set_active_id(previous):
-            self.core_node.set_active(0)
+        self.core_node.set_nodes(node["name"] for node in nodes)
 
     def set_proxy(self, enabled, available, address):
         self.proxy_mode.set_text("独立订阅 · HTTP / SOCKS5" if enabled else "独立订阅 · 尚未启用")
         self.address.set_text(address)
         self.copy.set_sensitive(available)
-        self.launch.set_sensitive(available)
-        self.launch_hint.set_text("先退出已打开的 Antigravity，再从此处启动。" if available else
-                                  ("独立代理正在等待服务启动。" if enabled else "添加订阅后，可以从这里启动 Antigravity。"))
 
     def copy_address(self, *_):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(self.address.get_text(), -1)
-        self.proxy_feedback.set_text("已复制代理地址。")
+        self.copy_feedback.set_text("已复制代理地址。")
