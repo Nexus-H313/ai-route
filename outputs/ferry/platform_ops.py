@@ -167,21 +167,24 @@ def parse_win_uplink_json(raw):
 def win_uplink_and_dns():
     """Query active default route interface alias and DNS servers on Windows."""
     script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction SilentlyContinue "
         "| Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.NextHop -ne '::' }; "
         "$out = foreach ($r in $routes) { "
         "$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
         "if ($a -and $a.Status -eq 'Up') { "
         "$dns = (Get-DnsClientServerAddress -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue).ServerAddresses; "
+        "$fam = if ($r.DestinationPrefix -eq '0.0.0.0/0') { 4 } else { 6 }; "
         "[PSCustomObject]@{ Alias=$a.Name; Description=$a.InterfaceDescription; "
         "Metric=([int]$r.RouteMetric + [int]$r.InterfaceMetric); "
-        "Family=if($r.DestinationPrefix -eq '0.0.0.0/0'){4}else{6}; Dns=@($dns) } } }; "
+        "Family=$fam; Dns=@($dns) } } }; "
         "$out | ConvertTo-Json -Compress -Depth 3"
     )
     try:
         raw = subprocess.check_output(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            timeout=5, text=True, stderr=subprocess.DEVNULL, **popen_kwargs())
+            timeout=15, text=True, encoding="utf-8", errors="replace",
+            stderr=subprocess.DEVNULL, **popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None, []
     return parse_win_uplink_json(raw)

@@ -247,9 +247,10 @@ class WindowsRealIntegrationTest(unittest.TestCase):
     def test_real_win_apis_uplink_proxy_and_local_apps(self):
         iface, dns = platform_ops.win_uplink_and_dns()
         self.assertIsInstance(iface, str)
+        self.assertTrue(iface)
         self.assertIsInstance(dns, list)
         self.assertIn(win_proxy.status(), ("off", "on", "external"))
-        apps = platform_ops.win_local_apps({8899})
+        apps = platform_ops.win_local_apps(8899)
         self.assertIsInstance(apps, dict)
 
     def test_real_local_yaml_import_with_unicode(self):
@@ -267,8 +268,8 @@ class WindowsRealIntegrationTest(unittest.TestCase):
         self.assertEqual(nodes[0]["name"], "东京测试节点")
 
     def test_real_qr_decode_exe_runs_without_missing_dlls(self):
-        # 32x32 blank white grayscale buffer should cleanly return None (not crash or miss DLLs).
-        result = qr_import.decode_pixels(b"\xff" * (32 * 32), 32, 32)
+        # 32x32 blank white RGBA buffer should cleanly return None (not crash or miss DLLs).
+        result = qr_import.decode_pixels(32, 32, 4, 32 * 4, b"\xff" * (32 * 32 * 4))
         self.assertIsNone(result)
 
     def _sample_doc(self):
