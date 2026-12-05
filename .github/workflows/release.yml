@@ -28,6 +28,7 @@ jobs:
             adwaita-icon-theme \
             curl \
             dbus-x11 \
+            fonts-wqy-zenhei \
             gir1.2-ayatanaappindicator3-0.1 \
             gir1.2-gtk-3.0 \
             gsettings-desktop-schemas \

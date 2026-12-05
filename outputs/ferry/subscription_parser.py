@@ -81,8 +81,10 @@ def download(url, *, usage=None, open_fn=urlopen, local_proxy=None):
     if (len(url) > 8192 or parsed.scheme not in ("http", "https")
             or not parsed.hostname or any(c.isspace() for c in url)):
         raise control.ControlError("请输入完整的 HTTP 或 HTTPS 订阅链接。")
+    # Avoid urllib's process-global _opener singleton caching stale proxy env vars.
+    primary_open = build_opener().open if open_fn is urlopen else open_fn
     try:
-        raw, userinfo = _read_response(open_fn, _make_request(url))
+        raw, userinfo = _read_response(primary_open, _make_request(url))
     except HTTPError as err:
         _handle_http_error(err)
     except (OSError, ValueError, http.client.HTTPException):
