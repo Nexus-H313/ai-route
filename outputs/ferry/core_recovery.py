@@ -5,6 +5,7 @@ import sys
 import time
 
 import control
+import platform_ops
 import probe
 import storage
 import subscription
@@ -62,7 +63,7 @@ def both_rounds_ok(rows):
 
 def live_service_ok(preset):
     # Exercise the same mixed port and domain rules the application actually uses.
-    return all(probe._request("curl", subscription.proxy_port(), None, endpoint, TIMEOUT)["ok"]
+    return all(probe._request(platform_ops.curl_bin(), subscription.proxy_port(), None, endpoint, TIMEOUT)["ok"]
                for endpoint in PRESETS[preset].endpoints)
 
 

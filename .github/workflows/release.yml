@@ -1,15 +1,22 @@
-name: Release Linux & Windows x86-64
+name: Build & Release Linux & Windows x86-64
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布标签名（例如 v0.4.0）'
-        required: true
+        description: '发布标签名（仅在勾选 publish_release 时使用，例如 v0.4.0）'
+        required: false
         default: 'v0.4.0'
+      publish_release:
+        description: '构建测试通过后同步发布 GitHub Release（默认仅上传可下载的 CI 测试包）'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -119,11 +126,11 @@ jobs:
           $sbExe = Get-ChildItem -Path (Join-Path $tmp "sing-box") -Filter "sing-box.exe" -Recurse | Select-Object -First 1
           Copy-Item $sbExe.FullName (Join-Path $runtime "sing-box.exe") -Force
 
-          # Build qr-decode.exe from quirc v1.2 + qr-decode.c using MinGW gcc
+          # Build static qr-decode.exe from quirc v1.2 + qr-decode.c using MinGW gcc
           $quircDir = Join-Path $tmp "quirc-src"
           git clone --branch v1.2 --depth 1 https://github.com/dlbeer/quirc.git $quircDir
           $quircFiles = Get-ChildItem -Path (Join-Path $quircDir "lib") -Filter "*.c" | ForEach-Object { $_.FullName }
-          & gcc -O2 -Wall -I (Join-Path $quircDir "lib") (Join-Path $runtime "qr-decode.c") @quircFiles -lm -o (Join-Path $runtime "qr-decode.exe")
+          & gcc -O2 -Wall -static -I (Join-Path $quircDir "lib") (Join-Path $runtime "qr-decode.c") @quircFiles -lm -o (Join-Path $runtime "qr-decode.exe")
           if ($LASTEXITCODE -ne 0) { throw "Failed to build qr-decode.exe" }
 
           # Remove Linux-only ELF binary from the Windows bundle directory
@@ -156,6 +163,21 @@ jobs:
           $ErrorActionPreference = "Stop"
           pyinstaller --clean --noconfirm outputs/ferry/ferry_win.spec
           if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
+
+      - name: Smoke-test packaged Ferry.exe
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpState = Join-Path $env:RUNNER_TEMP "ferry-exe-smoke"
+          $report = Join-Path $env:RUNNER_TEMP "ferry-smoke-report.txt"
+          New-Item -ItemType Directory -Force -Path $tmpState | Out-Null
+          $env:LOCALAPPDATA = $tmpState
+          $env:XDG_STATE_HOME = $tmpState
+          $proc = Start-Process -FilePath (Resolve-Path "dist/Ferry/Ferry.exe") -ArgumentList @("--smoke-test", $report) -Wait -PassThru
+          if (Test-Path $report) { Get-Content $report }
+          if ($proc.ExitCode -ne 0) { throw "Packaged Ferry.exe smoke test failed with exit code $($proc.ExitCode)" }
           Compress-Archive -Path "dist/Ferry" -DestinationPath "ferry-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
@@ -166,6 +188,7 @@ jobs:
 
   publish:
     needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     runs-on: ubuntu-24.04
     steps:
       - name: Download Linux artifact
@@ -191,11 +214,16 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip SHA256SUMS.txt --clobber
           else
+            extra=""
+            case "$tag" in
+              *-*) extra="--prerelease" ;;
+            esac
             gh release create "$tag" \
               ferry-linux-x86_64.tar.gz \
               ferry-windows-x86_64.zip \
               SHA256SUMS.txt \
               --title "Ferry ${tag} — Linux & Windows x86-64" \
               --notes "$notes" \
-              --generate-notes
+              --generate-notes \
+              $extra
           fi

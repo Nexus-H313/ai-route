@@ -15,9 +15,12 @@ sys.path.insert(0, str(SRC))
 
 import core_runtime
 import platform_ops
+import qr_import
 import route_tool
+import socket
 import storage
 import subscription as sub
+import subscription_parser
 import win_proxy
 import win_supervisor
 
@@ -214,6 +217,105 @@ class QtGuiSmokeTest(unittest.TestCase):
                 if win.tray is not None:
                     win.tray.hide()
                 win.close()
+
+
+@unittest.skipUnless(platform_ops.IS_WINDOWS, "Real Windows API and binary integration tests")
+class WindowsRealIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp))
+        self.stack.enter_context(patch.object(route_tool, "STATE", platform_ops.default_state_dir()))
+
+    def test_real_atomic_write_unicode_and_overwrite(self):
+        path = Path(self.temp) / "unicode.json"
+        platform_ops.atomic_write_json(path, {"label": "东京节点", "ok": True})
+        platform_ops.atomic_write_json(path, {"label": "新加坡节点 — 稳定", "round": 2})
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded, {"label": "新加坡节点 — 稳定", "round": 2})
+
+    def test_real_msvcrt_lock_file_exclusivity(self):
+        lock_path = Path(self.temp) / "exclusive.lock"
+        with platform_ops.lock_file(lock_path, wait=True):
+            with self.assertRaises(BlockingIOError):
+                with platform_ops.lock_file(lock_path, wait=False):
+                    pass
+        with platform_ops.lock_file(lock_path, wait=False):
+            self.assertTrue(lock_path.exists())
+
+    def test_real_win_apis_uplink_proxy_and_local_apps(self):
+        iface, dns = platform_ops.win_uplink_and_dns()
+        self.assertIsInstance(iface, str)
+        self.assertIsInstance(dns, list)
+        self.assertIn(win_proxy.status(), ("off", "on", "external"))
+        apps = platform_ops.win_local_apps({8899})
+        self.assertIsInstance(apps, dict)
+
+    def test_real_local_yaml_import_with_unicode(self):
+        sample = Path(self.temp) / "sub.yaml"
+        sample.write_text(
+            "proxies:\n"
+            "  - name: 东京测试节点\n"
+            "    type: http\n"
+            "    server: 198.51.100.1\n"
+            "    port: 8080\n",
+            encoding="utf-8",
+        )
+        nodes, skipped = subscription_parser.read_local(sample)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(nodes[0]["name"], "东京测试节点")
+
+    def test_real_qr_decode_exe_runs_without_missing_dlls(self):
+        # 32x32 blank white grayscale buffer should cleanly return None (not crash or miss DLLs).
+        result = qr_import.decode_pixels(b"\xff" * (32 * 32), 32, 32)
+        self.assertIsNone(result)
+
+    def _sample_doc(self):
+        return sub.pool("win-real", [{
+            "id": "win-real", "label": "实测订阅", "url": "https://example.test/sub",
+            "nodes": [
+                {"name": "HK-实测", "type": "http", "server": "198.51.100.10", "port": 8080},
+                {"name": "JP-实测", "type": "http", "server": "198.51.100.11", "port": 8080},
+            ],
+            "skipped": 0, "updated": 1, "attempt": 0, "prefix": False,
+        }])
+
+    def _free_port(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def _exercise_real_core(self, engine_name):
+        doc = self._sample_doc()
+        sub.save(doc)
+        sub.write_private("power.json", {"enabled": True})
+        port = self._free_port()
+        sub.write_private("port.json", port)
+        state = sub.ensure_controller_state({"name": engine_name})
+        sub.write_engine(state)
+        uplink = sub.current_uplink()
+        with sub.rendered_file(doc, state, uplink=uplink) as rendered:
+            sub.check_file(rendered.name, state)
+        sup = win_supervisor.Supervisor()
+        self.addCleanup(sup.stop_proxy)
+        with patch.object(sup, "_start_workers"):
+            sup.start_proxy()
+            self.assertEqual(sup.runtime_state(), "running")
+            cfg = sub.api_get("/configs")
+            self.assertIsInstance(cfg, dict)
+            proxies = sub.api_get("/proxies").get("proxies", {})
+            self.assertIn("AI-ROUTE", proxies)
+            with socket.create_connection(("127.0.0.1", port), timeout=2):
+                pass
+            sup.stop_proxy()
+            self.assertEqual(sup.runtime_state(), "stopped")
+
+    def test_real_mihomo_exe_check_and_live_http_controller(self):
+        self._exercise_real_core("mihomo")
+
+    def test_real_singbox_exe_check_and_live_http_controller(self):
+        self._exercise_real_core("sing-box")
 
 
 if __name__ == "__main__":

@@ -243,12 +243,12 @@ def _capture_routes(sock, missing, ingresses):
                 ports[key] = str(reservation.getsockname()[1])
         for host, via in missing:
             key = (host, via)
-            args = ["curl", "-q", "-sS", "--head", "--http1.1", "--max-time", "4",
+            args = [platform_ops.curl_bin(), "-q", "-sS", "--head", "--http1.1", "--max-time", "4",
                     "--connect-timeout", "3", "--local-port", ports[key], *ingresses[via],
-                    "-o", "/dev/null", f"https://{host}/"]
+                    "-o", os.devnull, f"https://{host}/"]
             try:
                 proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL)
+                                        stderr=subprocess.DEVNULL, **platform_ops.popen_kwargs())
             except OSError:
                 raise ControlError("无法启动用于核实目标分流的 curl。") from None
             stack.callback(_stop_probe, proc)

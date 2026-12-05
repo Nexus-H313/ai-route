@@ -12,6 +12,8 @@ datas = [
     (str(ROOT / "rules"), "rules"),
     (str(ROOT / "runtime"), "runtime"),
 ]
+if (ROOT / "ferry.ico").is_file():
+    datas.append((str(ROOT / "ferry.ico"), "."))
 
 hiddenimports = [
     "cli",

@@ -86,7 +86,7 @@ def target(port=None):
 
 def backup():
     try:
-        saved = json.loads((subscription.directory() / BACKUP).read_text())
+        saved = json.loads((subscription.directory() / BACKUP).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     if not isinstance(saved, dict) or not isinstance(saved.get("applied"), dict):

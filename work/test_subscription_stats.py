@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/ferry"))
+import platform_ops
 import route_tool
+import subscription
 import subscription_stats as stats
 
 
@@ -17,16 +19,18 @@ class SubscriptionStatsTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        env = patch.dict(os.environ, XDG_STATE_HOME=str(root))
-        state = patch.object(route_tool, "STATE", root/"ferry")
+        env = patch.dict(os.environ, XDG_STATE_HOME=str(root), LOCALAPPDATA=str(root))
         env.start()
         self.addCleanup(env.stop)
+        state_root = platform_ops.default_state_dir()
+        state = patch.object(route_tool, "STATE", state_root)
         state.start()
         self.addCleanup(state.stop)
         self.cat = SimpleNamespace(stamp=1, owners={"node":"one", "other":"two"},
                                    labels={"one":"订阅 A", "two":"订阅 B"}, web="AI-ROUTE-WEB")
-        (root / "ferry/subscription").mkdir(parents=True)
-        (root / "ferry/subscription/source.json").write_text("{}")
+        sub_dir = subscription.directory()
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        (sub_dir / "source.json").write_text("{}", encoding="utf-8")
         self.now = int(datetime.now().replace(hour=12, minute=0, second=0).timestamp())
         self.store = stats.Recorder()
         self.addCleanup(lambda: self.store.close())

@@ -246,7 +246,8 @@ def parse(raw, *, usage=None, userinfo=""):
 
 def read_local(path, *, usage=None):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise control.ControlError("请选择普通的 YAML 配置文件。")

@@ -33,7 +33,10 @@ def mihomo(cfg, nodes, groups, follow):
 
 def singbox(cfg, nodes, groups, follow, iface):
     tag = selector(nodes)
-    cfg["outbounds"].extend([{"type":"direct", "tag":"DIRECT", "bind_interface":iface},
+    direct = {"type":"direct", "tag":"DIRECT"}
+    if iface:
+        direct["bind_interface"] = iface
+    cfg["outbounds"].extend([direct,
                              {"type":"selector", "tag":tag, "outbounds":list(groups.values()), "default":groups[follow]}])
     route = cfg["route"]
     route["rule_set"] = [{"type":"local", "tag":name, "format":"binary", "path":str(RULE_DIR/(name+".srs"))}

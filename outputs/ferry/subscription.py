@@ -48,7 +48,7 @@ def directory():
 
 def saved_port():
     try:
-        port = json.loads((directory() / "port.json").read_text())
+        port = json.loads((directory() / "port.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     if type(port) is not int or not 1024 <= port <= 65535:
@@ -68,7 +68,8 @@ def choose_port(state):
     for candidate in [*candidates, *([0] * 16)]:
         with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
             try:
-                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if not platform_ops.IS_WINDOWS:
+                    tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 tcp.bind(("127.0.0.1", candidate))
                 tcp.listen(1)
                 port = tcp.getsockname()[1]
@@ -76,7 +77,8 @@ def choose_port(state):
                     continue
                 udp.bind(("127.0.0.1", port))
             except OSError as err:
-                if err.errno in (errno.EADDRINUSE, errno.EACCES):
+                if (err.errno in (errno.EADDRINUSE, errno.EACCES)
+                        or getattr(err, "winerror", None) in (10048, 10013)):
                     continue
                 raise
             if port != previous:
@@ -103,7 +105,7 @@ def sock_path():
 
 def load():
     try:
-        data = json.loads((directory() / "source.json").read_text())
+        data = json.loads((directory() / "source.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
 
@@ -145,15 +147,7 @@ def save(data):
     if "sources" in data:
         data = {"version":2, "id":data["id"], "sources":data["sources"]}
     root = private_dir(directory())
-    with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as f:
-        temp = Path(f.name)
-        try:
-            json.dump(data, f, ensure_ascii=False, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-            os.replace(temp, root / "source.json")
-        finally:
-            temp.unlink(missing_ok=True)
+    platform_ops.atomic_write_json(root / "source.json", data, ensure_ascii=False, allow_nan=False)
 
 
 def enabled():
@@ -162,7 +156,7 @@ def enabled():
 
 def power_settings():
     try:
-        return json.loads((directory() / "power.json").read_text())
+        return json.loads((directory() / "power.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}  # Existing active installations predate the power switch.
 
@@ -225,7 +219,7 @@ def current_uplink():
 
 def saved_uplink():
     try:
-        data = json.loads((directory() / UPLINK_FILE).read_text())
+        data = json.loads((directory() / UPLINK_FILE).read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, OSError):
         return None
     if (isinstance(data, dict) and isinstance(data.get("interface"), str)
@@ -236,7 +230,7 @@ def saved_uplink():
 
 def _mihomo_nameserver(addr, iface):
     host = f"[{addr}]" if ":" in addr else addr
-    return f"{host}#{iface}"
+    return f"{host}#{iface}" if iface else host
 
 
 def ensure_controller_state(state=None):
@@ -276,20 +270,14 @@ def config(doc, uplink=None, state=None):
 
 def engine_state():
     try:
-        return json.loads((directory() / "engine.json").read_text())
+        return json.loads((directory() / "engine.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {"name":"mihomo"}
 
 
 def write_private(file_name, state):
-    with tempfile.NamedTemporaryFile(mode="w", dir=private_dir(directory()), delete=False) as f:
-        try:
-            json.dump(state, f)
-            f.flush()
-            os.fsync(f.fileno())
-            os.replace(f.name, directory() / file_name)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+    root = private_dir(directory())
+    platform_ops.atomic_write_json(root / file_name, state, ensure_ascii=False, allow_nan=False)
 
 
 def write_engine(state):
@@ -298,7 +286,7 @@ def write_engine(state):
 
 def general_follow():
     try:
-        value = json.loads((directory() / "follow.json").read_text())["preset"]
+        value = json.loads((directory() / "follow.json").read_text(encoding="utf-8"))["preset"]
     except FileNotFoundError:
         return desktop_routes.DEFAULT_FOLLOW
     if value not in GROUPS:
@@ -360,7 +348,7 @@ def serve():
     info = current_uplink()
     write_private(UPLINK_FILE, info)
     fd = os.memfd_create("ferry-proxy")
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         write_config(f, doc, state, uplink=info)
         os.lseek(fd, 0, os.SEEK_SET)
         args = core_args(f"/proc/self/fd/{fd}", state)

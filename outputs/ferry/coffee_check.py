@@ -17,6 +17,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import platform_ops
+
 
 TRACE_HOSTS = ("claude.ai", "www.anthropic.com", "1.1.1.1")
 STATUS_URL = "https://ip.net.coffee/claude/status.json"
@@ -39,8 +41,7 @@ def _retry_seconds(value):
 
 
 def _cooldown_file(host):
-    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return base / "ferry" / "netcoffee-cooldowns" / host
+    return platform_ops.default_state_dir() / "netcoffee-cooldowns" / host
 
 
 def _backoff(host, delay=None):
@@ -49,16 +50,14 @@ def _backoff(host, delay=None):
         path = _cooldown_file(host)
         current = _cooldowns.get(host, 0)
         try:
-            current = max(current, float(path.read_text()))
+            current = max(current, float(path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             pass
         if delay is not None:
             current = max(current, time.time() + delay)
             try:
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-                    f.write(str(current))
-                os.replace(f.name, path)
+                platform_ops.atomic_write_text(path, str(current))
             except OSError:
                 pass
         _cooldowns[host] = current
@@ -73,14 +72,14 @@ def _get(port, token, url, deadline):
     seconds = min(4.0, deadline - time.monotonic())
     if seconds <= 0:
         return None, 0, "本轮超时"
-    args = ["curl", "-q", "--silent", "--compressed", "--include", "--suppress-connect-headers",
+    args = [platform_ops.curl_bin(), "-q", "--silent", "--compressed", "--include", "--suppress-connect-headers",
             "--max-filesize", "131072", "--noproxy", "", "--proxy", f"http://127.0.0.1:{port}",
             "--config", "-", "--connect-timeout", str(seconds), "--max-time", str(seconds), url]
     auth = f'proxy-user = "probe:{token}"\n'.encode() if token else b""
     started = time.monotonic()
     try:
         p = subprocess.run(args, input=auth, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=seconds + .5)
+                           timeout=seconds + .5, **platform_ops.popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None, 0, "请求未完成"
     elapsed = round(1000 * (time.monotonic() - started))

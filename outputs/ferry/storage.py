@@ -38,7 +38,7 @@ def state_dir():
 
 def read_json(name):
     try:
-        return json.loads((state_dir() / name).read_text())
+        return json.loads((state_dir() / name).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
 
@@ -46,15 +46,7 @@ def read_json(name):
 def save_json(name, data):
     root = state_dir()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile("w", dir=root, delete=False) as f:
-        try:
-            json.dump(data, f, ensure_ascii=False, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-        except BaseException:
-            Path(f.name).unlink(missing_ok=True)
-            raise
-    os.replace(f.name, root / name)
+    platform_ops.atomic_write_json(root / name, data, ensure_ascii=False, allow_nan=False)
 
 
 @contextlib.contextmanager

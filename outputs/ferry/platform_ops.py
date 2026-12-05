@@ -6,9 +6,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -46,6 +48,36 @@ def popen_kwargs():
     if IS_WINDOWS:
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
+
+
+def curl_bin():
+    if IS_WINDOWS:
+        return shutil.which("curl.exe") or shutil.which("curl") or "curl.exe"
+    return shutil.which("curl") or "curl"
+
+
+def atomic_write_text(path, text, *, encoding="utf-8", mode=None):
+    """Write text atomically, closing the temporary file before replacing (Windows-safe)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None and not IS_WINDOWS:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_json(path, data, *, ensure_ascii=False, allow_nan=False, mode=None):
+    payload = json.dumps(data, ensure_ascii=ensure_ascii, allow_nan=allow_nan)
+    atomic_write_text(path, payload, encoding="utf-8", mode=mode)
 
 
 @contextlib.contextmanager

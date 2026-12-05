@@ -1,6 +1,7 @@
 """Translate the supported subset of Clash nodes to sing-box without dropping transport options."""
 import http.client
 import json
+import os
 import secrets
 import socket
 
@@ -36,7 +37,9 @@ def outbound(node, iface):
         allowed += " sni servername alpn skip-cert-verify client-fingerprint reality-opts"
     fields(node, allowed)
     b = {"type": {"socks5":"socks", "ss":"shadowsocks"}.get(kind, kind), "tag":node["name"],
-         "server":node["server"], "server_port":node["port"], "bind_interface":iface}
+         "server":node["server"], "server_port":node["port"]}
+    if iface:
+        b["bind_interface"] = iface
     for src, dest in (("username","username"), ("password","password"), ("uuid","uuid"),
                       ("flow","flow"), ("alterId","alter_id"), ("tfo","tcp_fast_open"),
                       ("packet-encoding","packet_encoding")):
@@ -95,7 +98,7 @@ def convert(nodes, iface):
 
 
 def base(outbounds, inbounds, rules, final, resolver):
-    return {"log":{"level":"warn", "output":"/dev/null"}, "dns":{"servers":[dict(resolver, tag="resolver")]},
+    return {"log":{"level":"warn", "output":os.devnull}, "dns":{"servers":[dict(resolver, tag="resolver")]},
             "inbounds":inbounds, "outbounds":outbounds,
             "route":{"default_domain_resolver":"resolver", "rules":rules, "final":final}}
 
@@ -134,8 +137,12 @@ def service(nodes, iface, port, groups, domains, engine, directory, dns_servers,
     inbound = {"type":"mixed", "listen":"127.0.0.1", "listen_port":port}
     rules = [{"domain_suffix":list(suffixes), "action":"route", "outbound":groups[key]}
              for key, suffixes in domains.items()]
-    resolver = ({"type":"udp", "server":dns_servers[0], "bind_interface":iface}
-                if dns_servers else {"type":"local"})
+    if dns_servers:
+        resolver = {"type":"udp", "server":dns_servers[0]}
+        if iface:
+            resolver["bind_interface"] = iface
+    else:
+        resolver = {"type":"local"}
     config = base(outbounds, [inbound], rules, groups["gemini"], resolver)
     config["experimental"] = {
         "clash_api":{"external_controller":f"127.0.0.1:{engine['port']}", "secret":engine["secret"]},

@@ -40,15 +40,16 @@ def rewrite(text, active):
 
 
 def store_entry(path, text, mode):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-        tmp = Path(stream.name)
-        try:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
             stream.flush()
-            os.chmod(tmp, mode)
-            tmp.replace(path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        os.chmod(tmp, mode)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def sync_entries(user_dir, system_dirs, active):

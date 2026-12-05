@@ -1,6 +1,8 @@
 """Trigger a focused route review from an actual independent-proxy dial failure."""
+import http.client
 import json
 import os
+import socket
 import subprocess
 import re
 from selectors import DefaultSelector, EVENT_READ
@@ -60,6 +62,43 @@ class FaultListener:
                 self.pending[service] = time.monotonic()
             self.changed.set()
 
+    def _follow_http(self, state, stop):
+        conn = http.client.HTTPConnection("127.0.0.1", state["port"], timeout=1.0)
+        try:
+            conn.request("GET", "/logs?level=warning",
+                         headers={"Authorization": "Bearer " + state["secret"]})
+            response = conn.getresponse()
+            if response.status != 200:
+                return
+            pending = b""
+            check_settings = time.monotonic() + 2
+            while not stop.is_set():
+                if time.monotonic() >= check_settings:
+                    if (not subscription.enabled() or not storage.scheduled_enabled()
+                            or not storage.preferences()["fault_checks"]):
+                        break
+                    check_settings = time.monotonic() + 2
+                try:
+                    chunk = response.read1(8192)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()
+                if len(pending) > 65536:
+                    break
+                for raw in lines:
+                    if 0 < len(raw) <= 65536:
+                        try:
+                            self.record(json.loads(raw))
+                        except ValueError:
+                            pass
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        finally:
+            conn.close()
+
     def follow(self, stop):
         while not stop.is_set():
             if (not subscription.enabled() or not storage.scheduled_enabled()
@@ -67,11 +106,16 @@ class FaultListener:
                 stop.wait(2)
                 continue
             state = subscription.engine_state()
+            if platform_ops.IS_WINDOWS:
+                if state.get("port") and state.get("secret"):
+                    self._follow_http(state, stop)
+                stop.wait(1)
+                continue
             credential = None
-            if state["name"] == "sing-box" or (platform_ops.IS_WINDOWS and state.get("port") and state.get("secret")):
+            if state["name"] == "sing-box":
                 args = ["--config", "-", f"http://127.0.0.1:{state['port']}/logs?level=warning"]
                 credential = ('header = "Authorization: Bearer ' + state["secret"] + '"\n').encode()
-            elif not platform_ops.IS_WINDOWS and subscription.sock_path().is_socket():
+            elif subscription.sock_path().is_socket():
                 args = ["--unix-socket", str(subscription.sock_path()), "http://localhost/logs?level=warning"]
             else:
                 stop.wait(2)
