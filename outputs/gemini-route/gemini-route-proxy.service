@@ -1,0 +1,12 @@
+[Unit]
+Description=AI route subscription proxy
+
+[Service]
+ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/subscription.py"
+Restart=on-failure
+RestartSec=4
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=default.target

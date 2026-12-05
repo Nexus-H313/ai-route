@@ -1,0 +1,12 @@
+[Unit]
+Description=Recheck independent AI paths after proxy dial failures
+PartOf=gemini-route.timer
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/pool_faults.py"
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=on-failure
+RestartSec=5
+Nice=8
+UMask=0077

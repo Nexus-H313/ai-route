@@ -1,0 +1,10 @@
+[Unit]
+Description=AI service route selection
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/route_tool.py" worker
+Environment=PYTHONDONTWRITEBYTECODE=1
+Nice=8
+UMask=0077
+TimeoutStartSec=20min

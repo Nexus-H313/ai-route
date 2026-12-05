@@ -1,0 +1,10 @@
+[Unit]
+Description=Run a queued AI route check
+
+[Path]
+PathExists=%h/.local/state/gemini-route/request-full
+PathExists=%h/.local/state/gemini-route/request-claude-check
+Unit=gemini-route.service
+
+[Install]
+WantedBy=default.target

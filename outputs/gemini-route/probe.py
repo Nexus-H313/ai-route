@@ -1,0 +1,411 @@
+"""Cold, anonymous HTTPS probes through isolated Mihomo listeners (Linux)."""
+
+import concurrent.futures
+import contextlib
+import http.client
+import ipaddress
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+from collections.abc import Mapping
+
+import yaml
+
+
+import core_runtime
+from targets import DEFAULT_PRESET, PRESETS, validate
+
+
+def _uplink():
+    raw = subprocess.check_output(["ip", "-j", "-4", "route", "show", "table", "main",
+                                   "default"], timeout=5)
+    routes = [r for r in json.loads(raw) if r.get("dev") and r["dev"] != "lo"]
+    if not routes:
+        raise RuntimeError("找不到可用于节点探测的 IPv4 默认出口")
+    return min(routes, key=lambda r: r.get("metric", 0))["dev"]
+
+
+def _resolve_api(socket_path, host):
+    query = urllib.parse.urlencode({"name": host, "type": "A"})
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(os.fspath(socket_path))
+        client = http.client.HTTPConnection("localhost")
+        client.sock = sock
+        try:
+            client.request("GET", "/dns/query?" + query)
+            response = client.getresponse()
+            if response.status != 200:
+                raise ValueError("DNS")
+            answers = json.load(response).get("Answer", [])
+        finally:
+            client.close()
+    return next(a["data"] for a in answers if a.get("type") == 1)
+
+
+def _address(host, resolver):
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = ipaddress.ip_address(resolver(host))
+    if addr.is_unspecified or addr.is_loopback or addr.is_multicast or (
+            addr.version == 4 and addr in ipaddress.ip_network("198.18.0.0/15")):
+        raise ValueError("node address cannot be used on the physical uplink")
+    return str(addr)
+
+
+def _prepare(nodes, resolver, workers):
+    """Keep the original server hostname and pin its real address in Mihomo hosts.
+
+    This preserves implicit TLS SNI, WebSocket Host and protocol-specific peer
+    names while preventing the desktop's Fake-IP resolver from looping our dial.
+    """
+    valid = {}
+    failed = {}
+    for name, source in nodes.items():
+        if not isinstance(source, Mapping) or not source.get("type") or not source.get("server"):
+            failed[name] = "missing-node-config"
+        elif source.get("dialer-proxy"):
+            # Reproducing a multi-hop dependency requires its complete chain.
+            failed[name] = "chained-node-unsupported"
+        else:
+            valid[name] = dict(source)
+    hosts = {n["server"] for n in valid.values()}
+    addresses = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_address, h, resolver): h for h in hosts}
+        for future in concurrent.futures.as_completed(futures):
+            host = futures[future]
+            try:
+                addresses[host] = future.result()
+            except (OSError, ValueError, RuntimeError, StopIteration, KeyError, TypeError,
+                    http.client.HTTPException, subprocess.SubprocessError):
+                pass
+    for name, n in list(valid.items()):
+        if n["server"] not in addresses:
+            failed[name] = "relay-dns"
+            del valid[name]
+    return valid, failed, addresses
+
+
+class _CoreRejected(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def _listeners(nodes, addresses, interface, binary):
+    # The private temporary directory holds only core cache files. The actual
+    # proxy definitions and per-scan listener password are kept in an anonymous fd.
+    with contextlib.ExitStack() as stack:
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="gemini-route-"))
+        ports = {}
+        configs = []
+        listeners = []
+        token = secrets.token_hex(14)
+        with contextlib.ExitStack() as reservations:
+            for i, (name, node) in enumerate(nodes.items()):
+                handle = reservations.enter_context(socket.socket())
+                handle.bind(("127.0.0.1", 0))
+                port = handle.getsockname()[1]
+                ports[name] = port
+                alias = f"route-{i}"
+                proxy = dict(node, name=alias, **{"interface-name": interface})
+                # Local probes must leave on the selected physical uplink.
+                proxy.pop("routing-mark", None)
+                configs.append(proxy)
+                listeners.append({"name": f"test-{i}", "type": "http", "listen": "127.0.0.1",
+                                  "port": port, "proxy": alias,
+                                  "users": [{"username": "probe", "password": token}]})
+            names = {n["server"] for n in nodes.values()}
+            # Static hosts are consulted ahead of OS DNS by the isolated core.
+            # Numeric IPs can be used directly and need no hosts entry.
+            host_map = {h: addresses[h] for h in names if str(h) != addresses[h]}
+            config = {"mode": "rule", "log-level": "silent", "interface-name": interface,
+                      "allow-lan": False, "hosts": host_map, "ipv6": any(
+                          ":" in addresses[h] for h in names),
+                      "tun": {"enable": False}, "dns": {"enable": False, "use-hosts": True},
+                      "proxies": configs, "listeners": listeners, "rules": ["MATCH,REJECT"]}
+            fd = os.memfd_create("gemini-route-config", os.MFD_CLOEXEC)
+            output = stack.enter_context(os.fdopen(fd, "w+", encoding="utf-8"))
+            yaml.safe_dump(config, output, allow_unicode=True)
+            output.flush()
+            output.seek(0)
+        proc = subprocess.Popen([binary, "-d", directory, "-f", f"/proc/self/fd/{fd}"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, pass_fds=(fd,))
+        def stop():
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        stack.callback(stop)
+        pending = set(ports.values())
+        deadline = time.monotonic() + 5
+        while pending:
+            if proc.poll() is not None:
+                raise _CoreRejected()
+            if time.monotonic() >= deadline:
+                raise _CoreRejected()
+            for port in list(pending):
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=.1).close()
+                    pending.remove(port)
+                except OSError:
+                    pass
+            if pending:
+                time.sleep(.04)
+        yield ports, token, proc.pid
+
+
+def _socket_snapshot(ss, pid, address, port):
+    """Obtain two TCP_INFO byte counters per inode; missing access is unknown."""
+    try:
+        cmd = [ss, "-Htinep", "state", "established", "dst", address,
+               "and", "dport", "=", str(port)]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=.8)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    lines = result.stdout.splitlines()
+    sockets = {}
+    for i, row in enumerate(lines[:-1]):
+        if f"pid={pid}," not in row:
+            continue
+        inode = re.search(r"\bino:(\d+)", row)
+        stats = lines[i + 1]
+        sent = re.search(r"\bbytes_sent:(\d+)", stats)
+        if inode and sent:
+            retr = re.search(r"\bbytes_retrans:(\d+)", stats)
+            # iproute2 omits the retrans field when it equals zero.
+            sockets[inode[1]] = (int(sent[1]), int(retr[1]) if retr else 0)
+    return sockets
+
+
+@contextlib.contextmanager
+def _transport_sample(ss, pid, address, port):
+    """Sample only real TCP relay sockets opened by this isolated candidate.
+
+    Short-lived sockets can close between samples. Totals are observed bytes,
+    not on-wire loss or an application-specific retransmission rate.
+    """
+    totals = {}
+    baseline = _socket_snapshot(ss, pid, address, port) if ss else None
+    if baseline is None:
+        yield totals
+        return
+    end = threading.Event()
+    latest = {}
+
+    def observe():
+        snapshot = _socket_snapshot(ss, pid, address, port)
+        if snapshot is not None:
+            latest.update(snapshot)
+
+    def poll():
+        while not end.wait(.10):
+            observe()
+
+    worker = threading.Thread(target=poll, daemon=True)
+    worker.start()
+    try:
+        yield totals
+    finally:
+        end.set()
+        worker.join()
+        observe()
+        sent = retrans = flows = 0
+        for inode, (size, retries) in latest.items():
+            old_size, old_retries = baseline.get(inode, (0, 0))
+            if size > old_size:
+                flows += 1
+                sent += size - old_size
+                retrans += max(0, retries - old_retries)
+        if flows and sent >= retrans:
+            totals.update(sent=sent, retrans=retrans, flows=flows)
+
+
+def _result(error, seconds=0.0, status=0):
+    return {"ok": not error, "seconds": round(seconds, 4), "status": status, "error": error}
+
+
+def _request(curl, port, token, endpoint, timeout):
+    args = [curl, "-q", "--silent", "--show-error", "--http2", "--compressed",
+            "--noproxy", "", "--proxy", f"http://127.0.0.1:{port}", "--config", "-",
+            "--connect-timeout", str(min(timeout, 5)), "--max-time", str(timeout),
+            "-H", "Accept-Language: en-US,en;q=0.9",
+            "-w", "\n%{http_code}\t%{time_total}\t%{content_type}"]
+    for header in endpoint.headers:
+        args += ["-H", header]
+    if endpoint.post:
+        args += ["-H", "Content-Type: application/json", "--data", "{}"]
+    started = time.monotonic()
+    try:
+        run = subprocess.run([*args, endpoint.url], input=f'proxy-user = "probe:{token}"\n'.encode(),
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 2)
+    except subprocess.TimeoutExpired:
+        return _result("timeout", time.monotonic() - started)
+    body, _, info = run.stdout.rpartition(b"\n")
+    try:
+        code_text, elapsed, ctype = info.split(b"\t", 2)
+        code = int(code_text)
+        seconds = float(elapsed)
+    except ValueError:
+        return _result("invalid-curl-output", time.monotonic() - started)
+    if run.returncode:
+        err = {28: "timeout", 35: "tls", 56: "receive", 60: "certificate",
+               7: "connect", 52: "empty-reply"}.get(run.returncode, f"curl-{run.returncode}")
+    else:
+        err = validate(endpoint, code, ctype.decode("ascii", errors="replace"), body)
+    return _result(err, seconds, code)
+
+
+def _batches(nodes, addresses, interface, binary, run, reject):
+    if not nodes:
+        return
+    try:
+        with _listeners(nodes, addresses, interface, binary) as (ports, token, pid):
+            run({n: (port, token, pid) for n, port in ports.items()})
+    except _CoreRejected:
+        if len(nodes) == 1:
+            reject(next(iter(nodes)), "invalid-node-config")
+        else:
+            items = list(nodes.items())
+            split = len(items) // 2
+            for subset in (items[:split],items[split:]):
+                _batches(dict(subset), addresses, interface, binary, run, reject)
+
+
+def inspect_routes(nodes, *, resolve, interface, check, record, workers=2):
+    """Run independent, read-only diagnostics through each selected route."""
+    binary = core_runtime.binary()
+    valid, invalid, addresses = _prepare(nodes,resolve,workers)
+
+    def reject(name, reason):
+        record(name, {"status":"unavailable","checked":time.time(),"summary":"独立线路未能建立",
+                      "items":[],"note":reason})
+
+    def batch(listeners):
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = {pool.submit(check, name, port, token):name for name,(port,token,_) in listeners.items()}
+            for future in concurrent.futures.as_completed(futures):
+                name = futures[future]
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    reject(name,type(exc).__name__)
+                else:
+                    record(name,result)
+        finally:
+            pool.shutdown(wait=True,cancel_futures=True)
+
+    for name,why in invalid.items():
+        reject(name,why)
+    _batches(valid,addresses,interface,binary,batch,reject)
+
+
+def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, rounds=1,
+            interface=None, on_result=None, transport=False, preset=DEFAULT_PRESET):
+    """Return one record per node and round, invoking on_result in the calling thread.
+
+    nodes is a name→Mihomo proxy mapping or a list of proxy definitions. resolve
+    takes a server hostname and returns a real IP. Alternatively pass socket_path
+    to the production Mihomo controller. Existing selectors are never touched.
+    transport=True allocates an isolated PID for each of up to five finalists.
+    Its per-round transport field is None when no TCP bytes could be sampled.
+    """
+    if preset not in PRESETS:
+        raise ValueError("未知检测目标")
+    endpoints = PRESETS[preset].endpoints
+    if not 1 <= workers <= 32 or not 1 <= timeout <= 120 or not 1 <= rounds <= 100:
+        raise ValueError("无效的探测并发数、超时或轮数")
+    if not isinstance(nodes, Mapping):
+        nodes = {n["name"]: n for n in nodes}
+    if not nodes:
+        return []
+    if transport and len(nodes) > 5:
+        raise ValueError("TCP 重传复核最多同时比较 5 条候选线路")
+    curl = shutil.which("curl")
+    core = core_runtime.binary()
+    if not curl:
+        raise RuntimeError("线路检测需要 curl")
+    iface = interface or _uplink()
+    socket.if_nametoindex(iface)
+    if resolve is None:
+        if not socket_path:
+            raise ValueError("必须提供 resolve 或 socket_path")
+        def resolve(h):
+            return _resolve_api(socket_path, h)
+    valid, invalid, addresses = _prepare(nodes, resolve, workers)
+    out = []
+    def emit(row):
+        row["preset"] = preset
+        out.append(row)
+        if on_result:
+            on_result(row)
+
+    def emit_failure(name, reason):
+        for i in range(1, rounds + 1):
+            row = {"node": name, "round": i, "gemini": _result(reason),
+                   "antigravity": _result(reason)}
+            if transport:
+                row["transport"] = None
+            emit(row)
+
+    for name, reason in invalid.items():
+        emit_failure(name, reason)
+
+    ss = shutil.which("ss") if transport else None
+
+    def sample_rounds(listeners):
+        def sample(name, i):
+            port, token, pid = listeners[name]
+            node = valid[name]
+            monitor = (_transport_sample(ss, pid, addresses[node["server"]], node.get("port"))
+                       if transport and node.get("port") else contextlib.nullcontext({}))
+            row = {"node": name, "round": i}
+            with monitor as totals:
+                # These two storage slots are shared by the independent per-preset histories.
+                for slot, endpoint in zip(("gemini", "antigravity"), endpoints):
+                    row[slot] = _request(curl, port, token, endpoint, timeout)
+            if transport:
+                row["transport"] = totals or None
+            return row
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            for i in range(1, rounds + 1):
+                order = list(listeners)
+                random.shuffle(order)
+                futures = [pool.submit(sample, n, i) for n in order]
+                for task in concurrent.futures.as_completed(futures):
+                    emit(task.result())
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    if transport:
+        with contextlib.ExitStack() as stack:
+            listeners = {}
+            for n, config in valid.items():
+                try:
+                    ports, token, pid = stack.enter_context(_listeners({n: config}, addresses, iface, core))
+                    listeners[n] = (ports[n], token, pid)
+                except _CoreRejected:
+                    emit_failure(n, "invalid-node-config")
+            sample_rounds(listeners)
+    else:
+        _batches(valid,addresses,iface,core,sample_rounds,emit_failure)
+    return out
