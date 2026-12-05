@@ -1,16 +1,90 @@
-# Ferry
+<p align="center">
+  <img src="outputs/ferry/ferry.svg" alt="Ferry logo" width="76" height="76">
+</p>
 
-<img src="outputs/ferry/ferry.svg" alt="Ferry 应用图标" width="72" height="72">
+<h1 align="center">Ferry</h1>
 
-Linux 桌面工具，合并多份 Clash / Mihomo 订阅，为 Gemini（含 Antigravity）、Claude 和 GPT（含 Codex）分别检测和选择主备线路。每台电脑按自己的网络情况评分。普通换线作用于新连接，已中断的模型输出需要客户端重试。
+<p align="center">
+  <strong>AI-aware Linux desktop proxy &amp; route failover manager for Gemini (Antigravity), Claude, and GPT (Codex).</strong><br>
+  Dual-endpoint service probes · Kernel TCP retransmission filtering · Automatic Mihomo ↔ sing-box core failover
+</p>
 
-独立订阅模式默认使用 Mihomo。首次安装后代理处于停止状态。添加订阅，再点「启动代理」，后台会按设置自动选线。实际使用的本地代理连续失败、备用内核连续两轮复测通过时，工具会自动切换内核并验证恢复情况。打开「本地代理」可查看最近一次接管结果。
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-在支持 AppIndicator 的桌面上，启动 Ferry 后顶栏会显示它的波纹图标。关闭窗口会收起到托盘，点图标选「打开 Ferry」可回到原页面。窗口右上角和托盘菜单都可以启动或停止代理。按钮随内核实际状态更新，操作失败时可在提示框中直接重试。停止后桌面切回直连并暂停检测。
+<p align="center">
+  <a href="https://github.com/Nexus-H313/ai-route/releases"><img src="https://img.shields.io/github/v/release/Nexus-H313/ai-route?style=flat-square" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-Ubuntu%20Linux%20x86--64-E95420?style=flat-square" alt="Ubuntu Linux x86-64">
+  <img src="https://img.shields.io/badge/cores-Mihomo%20%2B%20sing--box-0068D6?style=flat-square" alt="Mihomo + sing-box">
+</p>
 
-## 安装
+<p align="center">
+  <img src="docs/screenshots/home.png" alt="Ferry Dashboard showing Gemini, Claude, and GPT/Codex primary/standby routes and 1-hour latency trend charts with automatic failover recovery" width="960">
+</p>
 
-从 [Releases](https://github.com/Nexus-H313/ai-route/releases) 下载 Linux x86-64 安装包。在带用户级 systemd 的 Ubuntu 桌面上解压安装：
+---
+
+## Why Ferry?
+
+Generic Clash / sing-box clients pick routes with `generate_204` ping checks. That breaks constantly for AI coding and chat workflows: a node can reply to `204` in 40 ms while still returning **geo-blocks, Cloudflare challenges, 403 auth blocks, or 25% TCP packet loss** that stalls streaming model output.
+
+**Ferry** merges multiple Clash / Mihomo subscriptions into one local desktop proxy and continuously scores, ranks, and fails over **independent primary & standby routes** for **Gemini (including Antigravity)**, **Claude**, and **GPT (including Codex)** based on your own machine's live network conditions.
+
+| Capability | Typical Clash / sing-box GUI | **Ferry** |
+| :--- | :--- | :--- |
+| Route health check | Generic HTTP `204` / ICMP latency | **Credential-free dual-endpoint AI validation** (web + model auth endpoints, geo-block & challenge detection) |
+| Packet loss / stalled streams | Not measured | **Per-PID kernel `TCP_INFO` retransmission sampling (`ss`)**; disqualifies high-retrans routes (≥ 15%) |
+| Per-AI isolation | Shared global/manual group | **Independent primary, standby, history & geo-affinity** for Gemini, Claude, and GPT/Codex |
+| Core crash / forwarding hang | Manual core switch | **Automatic Mihomo ↔ sing-box failover** with 2-round parallel verification, active-transfer deferral & rollback |
+| Application fault triggers | Polling only | Watches **proxy dial failures** & **Antigravity transport logs** to trigger immediate re-probes |
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/ranking.png" alt="Ferry per-AI route ranking with P90 latency, success rate, exit country, and TCP retransmission ratio">
+      <p align="center"><sub><strong>Per-AI Route Ranking &amp; TCP Retransmission</strong> — Dual-endpoint P90 latency, exit country, low/high retransmission grading, and automatic failover.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/proxy.png" alt="Ferry Local Proxy & Dual-Core Mihomo vs sing-box parallel benchmark and handover">
+      <p align="center"><sub><strong>Local Proxy &amp; Dual-Core Takeover</strong> — GNOME system proxy takeover, split routing, and side-by-side Mihomo vs. sing-box verification.</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Key Features
+
+- **Real AI Endpoint Probing (Zero Credentials Sent)**
+  - **Gemini / Antigravity**: validates Gemini web document (stripping `<script>`/`<style>` to avoid false positives) + Antigravity unauthenticated 401 JSON schema.
+  - **Claude**: validates `claude.ai/robots.txt` + Anthropic Messages API unauthenticated error schema, plus optional on-demand exit IP / DNS / WebRTC / browser environment diagnostics.
+  - **GPT / Codex**: validates ChatGPT homepage + Codex Responses unauthenticated JSON response.
+- **TCP Retransmission & Speed-First Route Scoring**
+  - Finalist checks launch isolated temporary listeners per node and poll Linux `ss` `TCP_INFO` counters (`bytes_sent` / `bytes_retrans`) to separate relay loss even when nodes share an entry host.
+  - Automatically fails over on consecutive endpoint failures, sustained high TCP retransmission (≥ 15%), or clearly faster ready candidates (≥ 20% & ≥ 0.20 s score improvement across 2 consecutive rounds), preferring same-region peers when healthy and crossing regions when slow (> 2.5 s) or down.
+- **Dual-Core (`Mihomo` + `sing-box`) Auto-Recovery**
+  - Runs **Mihomo** by default and bundles **sing-box** as a verified hot standby.
+  - On repeated live proxy failures, Ferry benchmarks candidates on the backup core over ephemeral ports for two rounds, defers handover while active connections are transferring data, verifies SOCKS5 + live endpoints after switching, and rolls back automatically if verification fails.
+- **Multi-Subscription Merge & Analytics**
+  - Import via **URL**, **local YAML**, **image / webcam QR code** (bundled minimal C `quirc` decoder, processed locally), or directly from existing **Clash Verge Rev** remote profiles.
+  - Tracks per-provider quota/expiry, 1/7/30-day multi-provider reliability & traffic comparison (SQLite WAL), and recent per-application connection attribution.
+- **Ubuntu GNOME & Linux Security Hygiene**
+  - AppIndicator tray icon (close-to-tray, live power button synced to `systemd --user` state, clean direct fallback on stop/crash).
+  - Automatic GNOME system proxy takeover, D-Bus activation environment sync, Antigravity `.desktop` launcher sync, and live uplink/DNS hot-reload when switching Wi-Fi/Ethernet or on IPv6-only networks.
+  - Core configs and per-probe credentials are passed via `memfd_create` (`/proc/self/fd/...`) and `curl --config -` stdin without touching disk; strict YAML alias/field sanitization; SHA-256 verification for bundled cores and mainland/LAN rulesets.
+
+> **Note:** Route switching applies to new connections; already-interrupted streaming model outputs still need to be retried by the client.
+
+---
+
+## Installation
+
+Download the Linux x86-64 release archive from [Releases](https://github.com/Nexus-H313/ai-route/releases) and install on an Ubuntu desktop with user `systemd`:
 
 ```sh
 tar -xzf ferry-linux-x86_64.tar.gz
@@ -19,11 +93,17 @@ cd ferry
 ferry gui
 ```
 
-打开「订阅管理」，自行选择 URL、本地 YAML 文件或二维码。二维码可从图片识别，也可使用摄像头扫描。全新 GNOME 桌面点击「启动代理」后会接管系统代理，从收藏栏启动 Antigravity 即可。运行期间其他程序改动系统代理时，Ferry 会自动重新接管；切换 Wi-Fi / 有线出口或 DNS 时，独立代理也会自动重载并保留当前选线。三种 AI 服务优先按各自的线路分流，局域网和命中中国大陆规则的目标直连，其余流量默认跟随 Gemini，也可改选 GPT/Codex 或 Claude。在「本地代理」页可复制 HTTP / SOCKS5 地址。首选端口为 `8899`，被占用时自动选择并记住备用端口。关闭窗口后后台检测仍会运行。支持格式、依赖和选线规则见[使用说明](outputs/ferry/使用说明.md)。
+1. Open **Subscriptions** (`订阅管理`) and add one or more Clash / Mihomo sources via URL, local YAML file, or QR code (image or webcam).
+2. Click **Start Proxy** (`启动代理`) in the header bar or tray menu. Ferry starts the local proxy (default `127.0.0.1:8899`, auto-picks and remembers a free port if occupied), takes over the GNOME system proxy, and begins background route selection.
+3. AI traffic routes through each service's own selector (`Gemini`, `Claude`, `GPT/Codex`), LAN & China mainland rules go direct, and general traffic follows Gemini by default (switchable to Claude or GPT/Codex anytime).
 
-## 从源码运行
+See the [full Chinese user guide](outputs/ferry/使用说明.md) for CLI commands, supported protocols, dependencies, and detailed scoring rules.
 
-源码在 `outputs/ferry/`，回归测试在 `work/`。安装包已包含经过校验的 Mihomo 和 sing-box。直接从 Git 检出时，可在仓库根目录按下面的步骤取回相同版本：
+---
+
+## Run from Source & Testing
+
+Application sources live in [`outputs/ferry/`](outputs/ferry/) and regression tests live in [`work/`](work/). Release tarballs already include verified `mihomo` and `sing-box` binaries. From a fresh Git checkout, fetch the exact SHA-256 verified cores before installing:
 
 ```sh
 (
@@ -45,4 +125,15 @@ ferry gui
 ./outputs/ferry/install.sh
 ```
 
-在仓库根目录运行 `./work/run-tests.sh`。测试使用 Xvfb、独立 D-Bus 会话和隔离的模拟网络出口，GTK 测试窗口只出现在虚拟显示器里，不依赖宿主机外网或默认路由。测试机需要 `xvfb`、`xauth` 和 `dbus-run-session`。第三方组件的出处和许可证见[内核](outputs/ferry/runtime/来源.md)和[品牌标志](outputs/ferry/brand/SOURCES.md)。
+Run the full automated regression suite (181 tests, including headless GTK UI tests under `Xvfb` + isolated D-Bus, with zero host network dependency):
+
+```sh
+./work/run-tests.sh
+```
+
+Test environment requires `xvfb`, `xauth`, and `dbus-run-session`.
+
+## Third-Party Attributions
+
+- Proxy cores & QR decoder licenses: [`outputs/ferry/runtime/来源.md`](outputs/ferry/runtime/来源.md)
+- Brand icons & licenses: [`outputs/ferry/brand/SOURCES.md`](outputs/ferry/brand/SOURCES.md)
