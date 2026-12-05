@@ -1,6 +1,5 @@
 """Local state persistence, locking, preferences and report helpers."""
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -10,11 +9,12 @@ import tempfile
 import time
 import uuid
 
+import platform_ops
 import ranking
 import subscription
 from targets import PRESETS
 
-DEFAULT_STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ferry"
+DEFAULT_STATE = platform_ops.default_state_dir()
 STATE = DEFAULT_STATE
 
 # The first entry is also the default for installations without this file.
@@ -61,8 +61,7 @@ def save_json(name, data):
 def settings_lock(wait=True):
     root = state_dir()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root / "settings.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with platform_ops.lock_file(root / "settings.lock", wait=wait):
         yield
 
 
@@ -70,16 +69,14 @@ def settings_lock(wait=True):
 def scan_lock(wait=False):
     root = state_dir()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root / "scan.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            (root / "progress.json").unlink(missing_ok=True)
+    try:
+        with platform_ops.lock_file(root / "scan.lock", wait=wait):
+            try:
+                yield True
+            finally:
+                (root / "progress.json").unlink(missing_ok=True)
+    except BlockingIOError:
+        yield False
 
 
 def progress():
@@ -87,12 +84,11 @@ def progress():
     lock_path = state_dir() / "scan.lock"
     if not lock_path.exists():
         return {}
-    with lock_path.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return read_json("progress.json")
-    return {}
+    try:
+        with platform_ops.lock_file(lock_path, wait=False):
+            return {}
+    except BlockingIOError:
+        return read_json("progress.json")
 
 
 def selection():

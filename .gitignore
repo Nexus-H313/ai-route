@@ -21,6 +21,8 @@
 !/outputs/ferry/*.py
 !/outputs/ferry/*.sh
 !/outputs/ferry/*.css
+!/outputs/ferry/*.spec
+!/outputs/ferry/requirements-qt.txt
 !/outputs/ferry/*.service
 !/outputs/ferry/*.timer
 !/outputs/ferry/*.path

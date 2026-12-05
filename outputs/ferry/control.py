@@ -18,6 +18,7 @@ from urllib.parse import quote, urlencode
 
 import yaml
 
+import platform_ops
 from targets import PRESETS
 
 
@@ -54,6 +55,8 @@ def _data_dir():
 
 
 def verge_configured():
+    if platform_ops.IS_WINDOWS:
+        return False
     return (_data_dir() / "clash-verge.yaml").is_file()
 
 
@@ -330,6 +333,11 @@ def _choose_group(sock, proxies, runtime, requested, preset):
 
 
 def _uplink(config):
+    if platform_ops.IS_WINDOWS:
+        iface, _ = platform_ops.win_uplink_and_dns()
+        if iface:
+            return iface
+        raise ControlError("无法识别可用于独立探测的出口网卡。")
     tun = (config.get("tun") or {}).get("device")
     configured = config.get("interface-name")
     if configured and configured.lower() != "auto":

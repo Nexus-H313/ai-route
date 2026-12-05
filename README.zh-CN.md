@@ -81,7 +81,11 @@
 
 ## 安装
 
-从 [Releases](https://github.com/Nexus-H313/ai-route/releases) 下载 Linux x86-64 安装包。在带用户级 systemd 的 Ubuntu 桌面上解压安装：
+从 [Releases](https://github.com/Nexus-H313/ai-route/releases) 下载对应平台安装包：
+
+### Linux x86-64（Ubuntu 桌面）
+
+在带用户级 systemd 的 Ubuntu 桌面上解压安装：
 
 ```sh
 tar -xzf ferry-linux-x86_64.tar.gz
@@ -89,6 +93,10 @@ cd ferry
 ./install.sh
 ferry gui
 ```
+
+### Windows x86-64（Windows 10 / 11）
+
+下载 `ferry-windows-x86_64.zip` 解压后直接双击运行 `Ferry\Ferry.exe`（免安装，内置 PySide6 桌面界面、系统托盘、Mihomo / sing-box 双内核、本地二维码图片识别与 Windows 系统代理接管；可在「设置」开启开机自启）。
 
 1. 打开「订阅管理」，自行选择 URL、本地 YAML 文件或二维码（图片识别 / 摄像头扫码）添加订阅。
 2. 点击窗口右上角或托盘菜单的「启动代理」，后台会按设置自动选线。全新 GNOME 桌面会自动接管系统代理，从收藏栏启动 Antigravity 即可使用。

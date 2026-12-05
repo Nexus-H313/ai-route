@@ -1,12 +1,19 @@
 """Explicit power control for the desktop proxy and its background workers."""
-import fcntl
 from contextlib import contextmanager
 import subprocess
 
 import control
+import platform_ops
 import storage
 import subscription
-import system_proxy
+
+
+def _desktop_proxy():
+    if platform_ops.IS_WINDOWS:
+        import win_proxy
+        return win_proxy
+    import system_proxy
+    return system_proxy
 
 
 PATH_UNIT = "ferry.path"
@@ -22,7 +29,10 @@ def managed_unit():
 
 
 def runtime_state(unit):
-    """Read the user manager's live state. The proxy is ready after ExecStartPost."""
+    """Read the live proxy state (systemd on Linux, local supervisor on Windows)."""
+    if platform_ops.IS_WINDOWS:
+        import win_supervisor
+        return win_supervisor.get_supervisor().runtime_state() if unit else "stopped"
     try:
         result = subprocess.run(
             ["systemctl", "--user", "show", "-p", "LoadState,ActiveState,SubState,MainPID", unit],
@@ -47,12 +57,13 @@ def runtime_state(unit):
 
 @contextmanager
 def operation_lock():
-    with (subscription.private_dir(subscription.directory()) / "power.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with platform_ops.lock_file(subscription.private_dir(subscription.directory()) / "power.lock"):
         yield
 
 
 def units(*args):
+    if platform_ops.IS_WINDOWS:
+        return
     try:
         subprocess.run(["systemctl", "--user", *args], check=True, timeout=30, capture_output=True)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -77,7 +88,7 @@ def stop_services():
         stopped = attempt(subscription.systemctl, "disable", "--now")
         if stopped or runtime_state(subscription.UNIT) in ("stopped", "failed"):
             attempt(subscription.write_private, "power.json", {"enabled": False})
-            attempt(system_proxy.direct, force=subscription.enabled())
+            attempt(_desktop_proxy().direct, force=subscription.enabled())
         root = storage.state_dir()
         for name in ("request-full", "request-claude-check"):
             attempt((root / name).unlink, missing_ok=True)
@@ -108,7 +119,7 @@ def set_running(running):
                 if unit == subscription.UNIT:
                     subscription.systemctl("enable", "--now")
                     subscription.wait_ready()
-                    system_proxy.claim()
+                    _desktop_proxy().claim()
                 units("enable", "--now", PATH_UNIT)
                 if storage.scheduled_enabled():
                     units("enable", "--now", TIMER_UNIT)

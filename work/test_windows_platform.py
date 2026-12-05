@@ -1,0 +1,220 @@
+"""Cross-platform Windows backend, proxy, supervisor and PySide6 GUI tests."""
+import contextlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+SRC = Path(__file__).resolve().parents[1] / "outputs/ferry"
+sys.path.insert(0, str(SRC))
+
+import core_runtime
+import platform_ops
+import route_tool
+import storage
+import subscription as sub
+import win_proxy
+import win_supervisor
+
+HAS_PYSIDE6 = importlib.util.find_spec("PySide6") is not None
+
+
+class MemoryRegistry:
+    def __init__(self):
+        self.data = {"ProxyEnable": 0, "ProxyServer": "", "ProxyOverride": ""}
+        self.notified = 0
+
+    def read(self):
+        return dict(self.data)
+
+    def write(self, updates):
+        self.data.update(updates)
+        self.notified += 1
+
+
+class WindowsPlatformTest(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp))
+        self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp) / "ferry"))
+
+    def test_parse_win_uplink_prefers_physical_ipv4_over_virtual_and_supports_ipv6(self):
+        raw = json.dumps([
+            {"Alias": "vEthernet (WSL)", "Description": "Hyper-V Virtual Ethernet Adapter",
+             "Metric": 5, "Family": 4, "Dns": ["172.20.0.1"]},
+            {"Alias": "Mihomo", "Description": "Wintun Userspace Tunnel",
+             "Metric": 1, "Family": 4, "Dns": ["198.18.0.2"]},
+            {"Alias": "WLAN", "Description": "Intel Wi-Fi 6E AX211",
+             "Metric": 35, "Family": 4, "Dns": ["192.168.1.1", "fe80::1%12"]},
+            {"Alias": "Ethernet", "Description": "Realtek PCIe GbE",
+             "Metric": 20, "Family": 4, "Dns": ["10.0.0.1"]},
+        ])
+        iface, dns = platform_ops.parse_win_uplink_json(raw)
+        self.assertEqual(iface, "Ethernet")
+        self.assertEqual(dns, ["10.0.0.1"])
+
+        v6_raw = json.dumps({
+            "Alias": "WLAN", "Description": "Intel Wi-Fi",
+            "Metric": 30, "Family": 6, "Dns": ["2001:4860:4860::8888", "fe80::1%8"],
+        })
+        iface6, dns6 = platform_ops.parse_win_uplink_json(v6_raw)
+        self.assertEqual(iface6, "WLAN")
+        self.assertEqual(dns6, ["2001:4860:4860::8888"])
+
+    def test_win_proxy_claim_detect_external_and_direct_cleanup(self):
+        reg = MemoryRegistry()
+        sub.write_private("power.json", {"enabled": True})
+        with patch.object(win_proxy, "backend", return_value=reg), patch.object(
+                sub, "enabled", return_value=True), patch.object(
+                sub, "proxy_port", return_value=8899), patch.object(
+                sub, "wait_ready"):
+            self.assertEqual(win_proxy.status(), "off")
+            msg = win_proxy.claim()
+            self.assertIn("接管", msg)
+            self.assertEqual(reg.data["ProxyEnable"], 1)
+            self.assertEqual(reg.data["ProxyServer"], "127.0.0.1:8899")
+            self.assertEqual(reg.notified, 1)
+            self.assertEqual(win_proxy.status(), "on")
+
+            reg.data["ProxyServer"] = "127.0.0.1:7890"
+            self.assertEqual(win_proxy.status(), "external")
+
+            win_proxy.claim()
+            self.assertEqual(reg.data["ProxyServer"], "127.0.0.1:8899")
+            self.assertEqual(win_proxy.status(), "on")
+
+            win_proxy.direct()
+            self.assertEqual(reg.data["ProxyEnable"], 0)
+            self.assertEqual(win_proxy.status(), "off")
+            self.assertIsNone(win_proxy.backup())
+
+    def test_windows_mihomo_config_uses_loopback_http_controller(self):
+        doc = sub.pool("win-sub", [{
+            "id": "win-sub", "label": "我的", "url": "https://example.test/sub",
+            "nodes": [{"name": "NodeA", "type": "http", "server": "198.51.100.1", "port": 8080}],
+            "skipped": 0, "updated": 1, "attempt": 0, "prefix": False,
+        }])
+        with patch.object(platform_ops, "IS_WINDOWS", True):
+            cfg = sub.config(doc, uplink={"interface": "WLAN", "dns": ["192.168.1.1"]})
+            self.assertIn("external-controller", cfg)
+            self.assertTrue(cfg["external-controller"].startswith("127.0.0.1:"))
+            self.assertTrue(cfg.get("secret"))
+            self.assertNotIn("external-controller-unix", cfg)
+            self.assertEqual(cfg["interface-name"], "WLAN")
+            saved = sub.engine_state()
+            self.assertTrue(sub._uses_http_controller(saved))
+
+    def test_core_runtime_resolves_exe_suffix_on_windows(self):
+        fake_root = Path(self.temp) / "bundle"
+        (fake_root / "runtime").mkdir(parents=True)
+        (fake_root / "runtime/mihomo.exe").write_bytes(b"MZ")
+        with patch.object(platform_ops, "IS_WINDOWS", True), patch.object(
+                platform_ops, "resource_dir", return_value=fake_root):
+            self.assertEqual(core_runtime.binary("mihomo"), str(fake_root / "runtime/mihomo.exe"))
+
+    def test_lock_file_roundtrip(self):
+        lock_path = Path(self.temp) / "test.lock"
+        with platform_ops.lock_file(lock_path, wait=True):
+            self.assertTrue(lock_path.exists())
+
+    def test_win_supervisor_start_and_stop_lifecycle(self):
+        sup = win_supervisor.Supervisor()
+
+        class FakeProc:
+            def __init__(self):
+                self.alive = True
+
+            def poll(self):
+                return None if self.alive else 0
+
+            def terminate(self):
+                self.alive = False
+
+            def wait(self, timeout=None):
+                self.alive = False
+                return 0
+
+        doc = sub.pool("win-sub", [{
+            "id": "win-sub", "label": "我的", "url": "https://example.test/sub",
+            "nodes": [{"name": "NodeA", "type": "http", "server": "198.51.100.1", "port": 8080}],
+            "skipped": 0, "updated": 1, "attempt": 0, "prefix": False,
+        }])
+        fake_proc = FakeProc()
+        with patch.object(platform_ops, "IS_WINDOWS", True), patch.object(
+                sub, "current_uplink", return_value={"interface": "WLAN", "dns": []}), patch.object(
+                sub, "core_args", return_value=["mihomo.exe", "-f", "cfg"]), patch.object(
+                sub, "wait_ready"), patch.object(
+                win_supervisor.subprocess, "Popen", return_value=fake_proc), patch.object(
+                sup, "_start_workers"):
+            sub.save(doc)
+            sub.write_private("power.json", {"enabled": True})
+            sup.start_proxy()
+            self.assertEqual(sup.runtime_state(), "running")
+            sup.stop_proxy()
+            self.assertEqual(sup.runtime_state(), "stopped")
+            self.assertFalse(fake_proc.alive)
+
+
+@unittest.skipUnless(HAS_PYSIDE6, "PySide6 is not installed in this Python environment")
+class QtGuiSmokeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp))
+        self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp) / "ferry"))
+
+    def test_qt_main_window_navigates_all_pages_and_renders_report(self):
+        import qt_app
+        import qt_theme
+
+        now = time.time()
+        storage.save_json("report.json", {
+            "preset": "gemini", "context": "ctx", "checked": now, "last_full": now,
+            "current": "HK-01", "standby": "SG-01", "line_count": 2, "reason": "线路稳定",
+            "trend": [{"ts": now - 120, "seconds": 0.45, "node": "HK-01"},
+                      {"ts": now - 60, "seconds": None, "node": "HK-01"},
+                      {"ts": now, "seconds": 0.38, "node": "HK-01"}],
+            "table": [
+                {"name": "HK-01", "samples": 4, "rate": 1.0, "primary": 0.4, "secondary": 0.5,
+                 "gemini": 0.4, "antigravity": 0.5, "score": 0.5, "ready": True, "signature": "s1",
+                 "country": "HK", "error": ""},
+                {"name": "SG-01", "samples": 4, "rate": 1.0, "primary": 0.6, "secondary": 0.7,
+                 "gemini": 0.6, "antigravity": 0.7, "score": 0.7, "ready": True, "signature": "s2",
+                 "country": "SG", "error": ""},
+            ],
+        })
+        with patch.object(qt_app.power, "managed_unit", return_value=None):
+            win = qt_app.FerryMainWindow()
+            try:
+                self.assertIn("QMainWindow", qt_theme.stylesheet("dark"))
+                self.assertIn("QMainWindow", qt_theme.stylesheet("light"))
+                for page in ("home", "service:gemini", "service:claude", "service:openai",
+                             "sources", "proxy", "connections", "stats", "settings"):
+                    win.navigate(page)
+                win.open_service("gemini")
+                self.assertEqual(win.service_page.table.rowCount(), 2)
+                self.assertEqual(win.service_page.current_lbl.text(), "HK-01")
+                self.assertEqual(len(win.home_page.plots["gemini"].points), 3)
+            finally:
+                win.timer.stop()
+                if win.tray is not None:
+                    win.tray.hide()
+                win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

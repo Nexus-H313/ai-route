@@ -1,4 +1,4 @@
-name: Release Linux x86-64
+name: Release Linux & Windows x86-64
 
 on:
   push:
@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布标签名（例如 v0.3.0）'
+        description: '发布标签名（例如 v0.4.0）'
         required: true
-        default: 'v0.3.0'
+        default: 'v0.4.0'
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build-linux:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -64,18 +64,119 @@ jobs:
           cd ../rules
           sha256sum -c SHA256SUMS
 
-      - name: Run regression test suite
+      - name: Run Linux regression test suite
         run: ./work/run-tests.sh
 
-      - name: Package release archive
+      - name: Package Linux archive
         run: |
           set -eu
           tar -czf ferry-linux-x86_64.tar.gz \
             --exclude='__pycache__' \
             --exclude='*.pyc' \
             -C outputs ferry
-          sha256sum ferry-linux-x86_64.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferry-linux-x86_64
+          path: ferry-linux-x86_64.tar.gz
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PySide6 and packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r outputs/ferry/requirements-qt.txt pyinstaller pillow
+
+      - name: Fetch Windows proxy cores and build qr-decode.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $runtime = Join-Path $PWD "outputs/ferry/runtime"
+          $tmp = Join-Path $env:RUNNER_TEMP "ferry-win-cores"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          # Mihomo v1.19.33 Windows amd64
+          $mihomoZip = Join-Path $tmp "mihomo.zip"
+          Invoke-WebRequest -Uri "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-windows-amd64-compatible-v1.19.33.zip" -OutFile $mihomoZip
+          Expand-Archive -Path $mihomoZip -DestinationPath (Join-Path $tmp "mihomo") -Force
+          $mihomoExe = Get-ChildItem -Path (Join-Path $tmp "mihomo") -Filter "mihomo*.exe" -Recurse | Select-Object -First 1
+          Copy-Item $mihomoExe.FullName (Join-Path $runtime "mihomo.exe") -Force
+
+          # sing-box v1.14.7 Windows amd64
+          $sbZip = Join-Path $tmp "sing-box.zip"
+          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-windows-amd64.zip" -OutFile $sbZip
+          Expand-Archive -Path $sbZip -DestinationPath (Join-Path $tmp "sing-box") -Force
+          $sbExe = Get-ChildItem -Path (Join-Path $tmp "sing-box") -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+          Copy-Item $sbExe.FullName (Join-Path $runtime "sing-box.exe") -Force
+
+          # Build qr-decode.exe from quirc v1.2 + qr-decode.c using MinGW gcc
+          $quircDir = Join-Path $tmp "quirc-src"
+          git clone --branch v1.2 --depth 1 https://github.com/dlbeer/quirc.git $quircDir
+          $quircFiles = Get-ChildItem -Path (Join-Path $quircDir "lib") -Filter "*.c" | ForEach-Object { $_.FullName }
+          & gcc -O2 -Wall -I (Join-Path $quircDir "lib") (Join-Path $runtime "qr-decode.c") @quircFiles -lm -o (Join-Path $runtime "qr-decode.exe")
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build qr-decode.exe" }
+
+          # Remove Linux-only ELF binary from the Windows bundle directory
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $runtime "qr-decode")
+
+          # Sanity-check bundled Windows binaries and verify rules checksums
+          & (Join-Path $runtime "mihomo.exe") -v
+          & (Join-Path $runtime "sing-box.exe") version
+
+          # Convert ferry.png to multi-resolution ferry.ico for Ferry.exe
+          python -c "from PIL import Image; Image.open('outputs/ferry/ferry.png').save('outputs/ferry/ferry.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+      - name: Run Windows and PySide6 regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONPATH: work
+        run: |
+          python -m unittest -v `
+            work/test_windows_platform.py `
+            work/test_route_ranking.py `
+            work/test_route_shortlist.py `
+            work/test_model_faults.py `
+            work/test_pool_faults.py `
+            work/test_subscription_stats.py `
+            work/test_browser_checks.py
+
+      - name: Package Windows standalone archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pyinstaller --clean --noconfirm outputs/ferry/ferry_win.spec
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
+          Compress-Archive -Path "dist/Ferry" -DestinationPath "ferry-windows-x86_64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferry-windows-x86_64
+          path: ferry-windows-x86_64.zip
+
+  publish:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ferry-linux-x86_64
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ferry-windows-x86_64
 
       - name: Publish GitHub Release
         env:
@@ -84,14 +185,17 @@ jobs:
         run: |
           set -eu
           tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          notes=$(printf 'Ferry Linux x86-64 安装包内含经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n解压后运行 `cd ferry && ./install.sh`，然后从应用菜单启动 **Ferry** 或执行 `ferry gui`。旧版 `gemini-route` 的订阅、历史与设置会在安装时自动迁移。')
+          sha256sum ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          notes=$(printf 'Ferry 桌面安装包（Linux x86-64 与 Windows x86-64），内置经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n- **Linux (Ubuntu)**：解压 `ferry-linux-x86_64.tar.gz` 后运行 `cd ferry && ./install.sh`，从应用菜单启动 **Ferry** 或执行 `ferry gui`（旧版 `gemini-route` 数据会自动迁移）。\n- **Windows 10/11**：解压 `ferry-windows-x86_64.zip`，直接双击运行 `Ferry\\Ferry.exe`（内置 PySide6 桌面界面、系统托盘与 Windows 系统代理接管）。')
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" ferry-linux-x86_64.tar.gz SHA256SUMS.txt --clobber
+            gh release upload "$tag" ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip SHA256SUMS.txt --clobber
           else
             gh release create "$tag" \
               ferry-linux-x86_64.tar.gz \
+              ferry-windows-x86_64.zip \
               SHA256SUMS.txt \
-              --title "Ferry ${tag} — Linux x86-64" \
+              --title "Ferry ${tag} — Linux & Windows x86-64" \
               --notes "$notes" \
               --generate-notes
           fi

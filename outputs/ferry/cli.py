@@ -5,6 +5,7 @@ import sys
 import time
 
 import control
+import platform_ops
 import ranking
 import storage
 import subscription
@@ -70,7 +71,8 @@ def main(routes):
     p.add_argument("action", choices=("status", "compare", "use", "restore"))
     p.add_argument("--preset", **preset_arg)
     p.add_argument("--node", help="指定订阅内的节点")
-    sub.add_parser("gui", help="打开桌面窗口")
+    p = sub.add_parser("gui", help="打开桌面窗口")
+    p.add_argument("--qt", action="store_true", help="使用 PySide6 (Qt6) 桌面界面")
     sub.add_parser("watch-faults", help="在启用定时检测时监听 Antigravity 连接故障")
     p = sub.add_parser("status", help="查看实测排名")
     p.add_argument("--all", action="store_true")
@@ -141,6 +143,9 @@ def main(routes):
     if args.command == "watch-faults":
         return routes.watch_faults()
     if args.command == "gui":
+        if platform_ops.IS_WINDOWS or getattr(args, "qt", False):
+            import qt_app
+            return qt_app.show()
         import window
         return window.show()
     if args.command == "target":

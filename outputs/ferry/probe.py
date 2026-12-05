@@ -22,12 +22,18 @@ import yaml
 
 
 import core_runtime
+import platform_ops
 import singbox
 from pathlib import Path
 from targets import DEFAULT_PRESET, PRESETS, validate
 
 
 def _uplink():
+    if platform_ops.IS_WINDOWS:
+        iface, _ = platform_ops.win_uplink_and_dns()
+        if iface:
+            return iface
+        raise RuntimeError("找不到可用于节点探测的默认出口")
     for family in ("-4", "-6"):
         try:
             raw = subprocess.check_output(["ip", "-j", family, "route", "show", "table", "main",
@@ -117,7 +123,9 @@ def _mihomo_probes(nodes, addresses, ports, token, interface):
     for i, (name, node) in enumerate(nodes.items()):
         port = ports[name]
         alias = f"route-{i}"
-        proxy = dict(node, name=alias, **{"interface-name": interface})
+        proxy = dict(node, name=alias)
+        if interface:
+            proxy["interface-name"] = interface
         # Local probes must leave on the selected physical uplink.
         proxy.pop("routing-mark", None)
         configs.append(proxy)
@@ -128,10 +136,13 @@ def _mihomo_probes(nodes, addresses, ports, token, interface):
     # Static hosts are consulted ahead of OS DNS by the isolated core.
     # Numeric IPs can be used directly and need no hosts entry.
     host_map = {h: addresses[h] for h in names if str(h) != addresses[h]}
-    return {"mode": "rule", "log-level": "silent", "interface-name": interface,
-            "allow-lan": False, "hosts": host_map, "ipv6": any(":" in addresses[h] for h in names),
-            "tun": {"enable": False}, "dns": {"enable": False, "use-hosts": True},
-            "proxies": configs, "listeners": listeners, "rules": ["MATCH,REJECT"]}
+    cfg = {"mode": "rule", "log-level": "silent",
+           "allow-lan": False, "hosts": host_map, "ipv6": any(":" in addresses[h] for h in names),
+           "tun": {"enable": False}, "dns": {"enable": False, "use-hosts": True},
+           "proxies": configs, "listeners": listeners, "rules": ["MATCH,REJECT"]}
+    if interface:
+        cfg["interface-name"] = interface
+    return cfg
 
 
 @contextlib.contextmanager
@@ -142,27 +153,41 @@ def _listeners(nodes, addresses, interface, binary):
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="ferry-"))
         ports = {}
         token = secrets.token_hex(14)
+        is_singbox = Path(binary).stem == "sing-box"
+        pass_fds = ()
         with contextlib.ExitStack() as reservations:
             for name in nodes:
                 handle = reservations.enter_context(socket.socket())
                 handle.bind(("127.0.0.1", 0))
                 port = handle.getsockname()[1]
                 ports[name] = port
-            fd = os.memfd_create("ferry-config", os.MFD_CLOEXEC)
-            output = stack.enter_context(os.fdopen(fd, "w+", encoding="utf-8"))
-            if Path(binary).name == "sing-box":
-                config = singbox.probes(nodes, addresses, ports, token, interface)
-                json.dump(config, output)
-                args = [binary, "run", "-D", directory, "-c", f"/proc/self/fd/{fd}"]
+            if hasattr(os, "memfd_create") and not platform_ops.IS_WINDOWS:
+                fd = os.memfd_create("ferry-config", os.MFD_CLOEXEC)
+                output = stack.enter_context(os.fdopen(fd, "w+", encoding="utf-8"))
+                if is_singbox:
+                    config = singbox.probes(nodes, addresses, ports, token, interface)
+                    json.dump(config, output)
+                    args = [binary, "run", "-D", directory, "-c", f"/proc/self/fd/{fd}"]
+                else:
+                    config = _mihomo_probes(nodes, addresses, ports, token, interface)
+                    yaml.safe_dump(config, output, allow_unicode=True)
+                    args = [binary, "-d", directory, "-f", f"/proc/self/fd/{fd}"]
+                output.flush()
+                output.seek(0)
+                pass_fds = (fd,)
             else:
-                config = _mihomo_probes(nodes, addresses, ports, token, interface)
-                yaml.safe_dump(config, output, allow_unicode=True)
-                args = [binary, "-d", directory, "-f", f"/proc/self/fd/{fd}"]
-            output.flush()
-            output.seek(0)
+                cfg_path = Path(directory) / ("config.json" if is_singbox else "config.yaml")
+                with cfg_path.open("w", encoding="utf-8") as output:
+                    if is_singbox:
+                        json.dump(singbox.probes(nodes, addresses, ports, token, interface), output)
+                        args = [binary, "run", "-D", directory, "-c", str(cfg_path)]
+                    else:
+                        yaml.safe_dump(_mihomo_probes(nodes, addresses, ports, token, interface), output, allow_unicode=True)
+                        args = [binary, "-d", directory, "-f", str(cfg_path)]
         proc = subprocess.Popen(args,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, pass_fds=(fd,))
+                                stderr=subprocess.DEVNULL, pass_fds=pass_fds,
+                                **platform_ops.popen_kwargs())
         def stop():
             if proc.poll() is None:
                 proc.terminate()
@@ -277,7 +302,8 @@ def _request(curl, port, token, endpoint, timeout):
     try:
         credentials = f'proxy-user = "probe:{token}"\n'.encode() if token else b""
         run = subprocess.run([*args, endpoint.url], input=credentials,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 2)
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 2,
+                             **platform_ops.popen_kwargs())
     except subprocess.TimeoutExpired:
         return _result("timeout", time.monotonic() - started)
     body, _, info = run.stdout.rpartition(b"\n")
@@ -363,12 +389,13 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
         return []
     if transport and len(nodes) > 5:
         raise ValueError("TCP 重传复核最多同时比较 5 条候选线路")
-    curl = shutil.which("curl")
+    curl = shutil.which("curl") or shutil.which("curl.exe")
     core = core_runtime.binary(engine)
     if not curl:
         raise RuntimeError("线路检测需要 curl")
     iface = interface or _uplink()
-    socket.if_nametoindex(iface)
+    if not platform_ops.IS_WINDOWS:
+        socket.if_nametoindex(iface)
     if resolve is None:
         if not socket_path:
             raise ValueError("必须提供 resolve 或 socket_path")
@@ -393,7 +420,7 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
     for name, reason in invalid.items():
         emit_failure(name, reason)
 
-    ss = shutil.which("ss") if transport else None
+    ss = shutil.which("ss") if (transport and not platform_ops.IS_WINDOWS) else None
 
     def sample_rounds(listeners):
         def sample(name, i):

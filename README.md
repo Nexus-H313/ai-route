@@ -5,7 +5,7 @@
 <h1 align="center">Ferry</h1>
 
 <p align="center">
-  <strong>AI-aware Linux desktop proxy &amp; route failover manager for Gemini (Antigravity), Claude, and GPT (Codex).</strong><br>
+  <strong>AI-aware Linux &amp; Windows desktop proxy &amp; route failover manager for Gemini (Antigravity), Claude, and GPT (Codex).</strong><br>
   Dual-endpoint service probes · Kernel TCP retransmission filtering · Automatic Mihomo ↔ sing-box core failover
 </p>
 
@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/Nexus-H313/ai-route/releases"><img src="https://img.shields.io/github/v/release/Nexus-H313/ai-route?style=flat-square" alt="Release"></a>
-  <img src="https://img.shields.io/badge/platform-Ubuntu%20Linux%20x86--64-E95420?style=flat-square" alt="Ubuntu Linux x86-64">
+  <img src="https://img.shields.io/badge/platform-Ubuntu%20Linux%20%7C%20Windows%20x86--64-E95420?style=flat-square" alt="Ubuntu Linux | Windows x86-64">
   <img src="https://img.shields.io/badge/cores-Mihomo%20%2B%20sing--box-0068D6?style=flat-square" alt="Mihomo + sing-box">
 </p>
 
@@ -84,7 +84,11 @@ Generic Clash / sing-box clients pick routes with `generate_204` ping checks. Th
 
 ## Installation
 
-Download the Linux x86-64 release archive from [Releases](https://github.com/Nexus-H313/ai-route/releases) and install on an Ubuntu desktop with user `systemd`:
+Download the release archive for your platform from [Releases](https://github.com/Nexus-H313/ai-route/releases):
+
+### Linux x86-64 (Ubuntu Desktop)
+
+Install on an Ubuntu desktop with user `systemd`:
 
 ```sh
 tar -xzf ferry-linux-x86_64.tar.gz
@@ -92,6 +96,10 @@ cd ferry
 ./install.sh
 ferry gui
 ```
+
+### Windows x86-64 (Windows 10 / 11)
+
+Extract `ferry-windows-x86_64.zip` and launch `Ferry\Ferry.exe` directly — no Python installation required. It bundles the PySide6 (Qt6) desktop UI, system tray, verified Mihomo &amp; sing-box cores, local QR image decoder, and automatic Windows system proxy takeover (optional autostart on login is available in **Settings**).
 
 1. Open **Subscriptions** (`订阅管理`) and add one or more Clash / Mihomo sources via URL, local YAML file, or QR code (image or webcam).
 2. Click **Start Proxy** (`启动代理`) in the header bar or tray menu. Ferry starts the local proxy (default `127.0.0.1:8899`, auto-picks and remembers a free port if occupied), takes over the GNOME system proxy, and begins background route selection.

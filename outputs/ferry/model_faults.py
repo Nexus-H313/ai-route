@@ -7,8 +7,9 @@ from pathlib import Path
 import re
 import time
 
+import platform_ops
 
-DEFAULT_LOG = Path.home() / ".config/Antigravity/logs/language_server.log"
+DEFAULT_LOG = platform_ops.default_antigravity_log()
 MAX_READ = 256 * 1024
 MAX_LINE = 8192
 MAX_AGE = 120

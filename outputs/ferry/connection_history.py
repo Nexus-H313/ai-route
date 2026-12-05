@@ -13,6 +13,7 @@ import time
 
 import control
 import desktop_routes
+import platform_ops
 import storage
 import subscription
 import subscription_stats
@@ -99,6 +100,8 @@ def socket_apps(lines, port, executable):
 
 
 def local_apps(port):
+    if platform_ops.IS_WINDOWS:
+        return platform_ops.win_local_apps(port, COMPAT_PORT)
     expr = f"( dport = :{port} or dport = :{COMPAT_PORT} or sport = :{COMPAT_PORT} )"
     try:
         lines = subprocess.run(["ss", "-HOnitp", "state", "established", expr],
@@ -235,10 +238,11 @@ class History:
         return rows
 
 
-def run():
-    stop = Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+def run(stop=None):
+    if stop is None:
+        stop = Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: stop.set())
     try:
         saved = storage.read_json(FILE)
     except ValueError:

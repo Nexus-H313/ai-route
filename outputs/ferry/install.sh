@@ -48,7 +48,7 @@ for core in mihomo sing-box qr-decode; do
     mv -f "$core_tmp" "$app/runtime/$core"
 done
 install -m 644 "$src/runtime/LICENSE" "$src/runtime/LICENSE-sing-box" "$src/runtime/LICENSE-quirc" "$src/runtime/SHA256SUMS" "$src/runtime/来源.md" "$app/runtime/"
-for module in route_tool.py storage.py core_recovery.py cli.py power.py control.py probe.py ranking.py targets.py window.py ui_widgets.py window_actions.py tray.py detail_view.py appearance.py management_view.py home_view.py settings_view.py claude_checks.py browser_check.py coffee_check.py model_faults.py subscription.py subscription_parser.py desktop_routes.py desktop_client.py system_proxy.py qr_import.py singbox.py core_runtime.py pool_faults.py connections_view.py connection_history.py subscription_stats.py subscription_stats_view.py; do
+for module in route_tool.py storage.py core_recovery.py cli.py power.py control.py probe.py ranking.py targets.py window.py ui_widgets.py window_actions.py tray.py detail_view.py appearance.py management_view.py home_view.py settings_view.py claude_checks.py browser_check.py coffee_check.py model_faults.py subscription.py subscription_parser.py desktop_routes.py desktop_client.py system_proxy.py qr_import.py singbox.py core_runtime.py pool_faults.py connections_view.py connection_history.py subscription_stats.py subscription_stats_view.py platform_ops.py win_proxy.py win_supervisor.py ferry_win.py qt_theme.py qt_widgets.py qt_views.py qt_app.py; do
     install -m 644 "$src/$module" "$app/$module"
 done
 install -m 644 "$src/theme.css" "$src/使用说明.md" "$app/"

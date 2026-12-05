@@ -1,7 +1,6 @@
 """Private subscription storage and the independent loopback proxy instance."""
 import contextlib
 import errno
-import fcntl
 import hashlib
 import http.client
 import ipaddress
@@ -20,6 +19,7 @@ import yaml
 import control
 import desktop_routes
 import core_runtime
+import platform_ops
 import singbox
 import subscription_parser
 from subscription_parser import (
@@ -43,8 +43,7 @@ UPLINK_FILE = "uplink.json"
 
 
 def directory():
-    base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
-    return Path(base) / "ferry/subscription"
+    return platform_ops.default_state_dir() / "subscription"
 
 
 def saved_port():
@@ -93,8 +92,7 @@ def private_dir(path):
 
 @contextlib.contextmanager
 def source_lock():
-    with (private_dir(directory()) / "sources.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with platform_ops.lock_file(private_dir(directory()) / "sources.lock"):
         yield
 
 
@@ -192,6 +190,9 @@ def download(url, *, usage=None):
 
 
 def dns_servers(iface):
+    if platform_ops.IS_WINDOWS:
+        _, dns = platform_ops.win_uplink_and_dns()
+        return dns
     v4, v6 = [], []
     try:
         result = subprocess.check_output(["resolvectl", "dns", iface], timeout=3, text=True,
@@ -213,6 +214,11 @@ def dns_servers(iface):
 
 
 def current_uplink():
+    if platform_ops.IS_WINDOWS:
+        iface, dns = platform_ops.win_uplink_and_dns()
+        if not iface:
+            raise control.ControlError("无法识别可用于独立探测的出口网卡。")
+        return {"interface": iface, "dns": dns}
     iface = control._uplink({})
     return {"interface": iface, "dns": dns_servers(iface)}
 
@@ -233,20 +239,38 @@ def _mihomo_nameserver(addr, iface):
     return f"{host}#{iface}"
 
 
-def config(doc, uplink=None):
+def ensure_controller_state(state=None):
+    """On Windows (or sing-box), ensure a private loopback HTTP controller port + secret."""
+    current = dict(state or engine_state())
+    if current["name"] == "sing-box" or platform_ops.IS_WINDOWS:
+        if not current.get("port") or not current.get("secret"):
+            current.update(singbox.private_controller())
+            write_engine(current)
+    return current
+
+
+def config(doc, uplink=None, state=None):
     info = uplink or current_uplink()
     iface = info["interface"]
     servers = [_mihomo_nameserver(addr, iface) for addr in info["dns"]]
     names = [node["name"] for node in doc["nodes"]]
     rules = [f"DOMAIN-SUFFIX,{domain},{GROUPS[service]}" for service, domains in SERVICE_DOMAINS.items()
              for domain in domains]
-    cfg = {"mode":"rule", "mixed-port":proxy_port(), "allow-lan":False, "bind-address":"127.0.0.1",
-            "external-controller-unix":str(sock_path()), "log-level":"silent", "interface-name":iface,
-            "profile":{"store-selected":True}, "dns":{"enable":True, "enhanced-mode":"redir-host",
-            "nameserver":servers or ["system"], "proxy-server-nameserver":servers or ["system"]},
-            "tun":{"enable":False}, "proxies":doc["nodes"],
-            "proxy-groups":[{"name":name, "type":"select","proxies":names} for name in GROUPS.values()],
-            "rules":rules}
+    cfg = {"mode": "rule", "mixed-port": proxy_port(), "allow-lan": False, "bind-address": "127.0.0.1",
+           "log-level": "silent",
+           "profile": {"store-selected": True}, "dns": {"enable": True, "enhanced-mode": "redir-host",
+           "nameserver": servers or ["system"], "proxy-server-nameserver": servers or ["system"]},
+           "tun": {"enable": False}, "proxies": doc["nodes"],
+           "proxy-groups": [{"name": name, "type": "select", "proxies": names} for name in GROUPS.values()],
+           "rules": rules}
+    if iface:
+        cfg["interface-name"] = iface
+    if platform_ops.IS_WINDOWS:
+        ctrl = ensure_controller_state(state)
+        cfg["external-controller"] = f"127.0.0.1:{ctrl['port']}"
+        cfg["secret"] = ctrl["secret"]
+    else:
+        cfg["external-controller-unix"] = str(sock_path())
     return desktop_routes.mihomo(cfg, doc["nodes"], GROUPS, general_follow())
 
 
@@ -304,21 +328,27 @@ def write_config(f, doc, state, uplink=None):
                               state, directory(), info["dns"], general_follow())
         json.dump(cfg, f)
     else:
-        yaml.safe_dump(config(doc, info), f, allow_unicode=True)
+        yaml.safe_dump(config(doc, info, state=state), f, allow_unicode=True)
     f.flush()
     return info
 
 
+class _TempPath:
+    def __init__(self, path):
+        self.name = str(path)
+
+
+@contextlib.contextmanager
 def rendered_file(doc, state=None, uplink=None):
-    state = state or engine_state()
-    f = tempfile.NamedTemporaryFile(mode="w+", dir=private_dir(directory()),
-                                    suffix=".json" if state["name"] == "sing-box" else ".yaml")
+    state = ensure_controller_state(state) if platform_ops.IS_WINDOWS else (state or engine_state())
+    fd, path = tempfile.mkstemp(dir=private_dir(directory()),
+                                suffix=".json" if state["name"] == "sing-box" else ".yaml")
     try:
-        write_config(f, doc, state, uplink=uplink)
-        return f
-    except BaseException:
-        f.close()
-        raise
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            write_config(f, doc, state, uplink=uplink)
+        yield _TempPath(path)
+    finally:
+        Path(path).unlink(missing_ok=True)
 
 
 def serve():
@@ -393,16 +423,20 @@ def confirm_listener(pid):
     raise control.ControlError(f"内核未监听 127.0.0.1:{port}，将重新选择端口。")
 
 
+def _uses_http_controller(state):
+    return state["name"] == "sing-box" or (platform_ops.IS_WINDOWS and bool(state.get("port") and state.get("secret")))
+
+
 def api_get(endpoint):
     state = engine_state()
-    if state["name"] == "sing-box":
+    if _uses_http_controller(state):
         return singbox.request(state, "GET", endpoint)
     return control._get(sock_path(), endpoint)
 
 
 def api_put(endpoint, body):
     state = engine_state()
-    if state["name"] == "sing-box":
+    if _uses_http_controller(state):
         return singbox.request(state, "PUT", endpoint, body)
     client = control._UnixClient(sock_path())
     try:
@@ -417,6 +451,18 @@ def api_put(endpoint, body):
 
 
 def systemctl(*args):
+    if platform_ops.IS_WINDOWS:
+        import win_supervisor
+        sup = win_supervisor.get_supervisor()
+        action = args[0] if args else ""
+        if action == "disable":
+            sup.stop_proxy()
+        elif action == "restart":
+            sup.restart_proxy()
+        elif action in ("enable", "start"):
+            if sup.runtime_state() != "running":
+                sup.start_proxy()
+        return
     try:
         subprocess.run(["systemctl", "--user", *args, UNIT], timeout=15, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -546,7 +592,7 @@ def import_clash_sources(selected):
 
 def check_file(path, state=None):
     result = subprocess.run(core_args(path, state, check=True), env=runtime_env(), timeout=20, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+                            stderr=subprocess.DEVNULL, **platform_ops.popen_kwargs())
     if result.returncode:
         raise control.ControlError("所选内核无法加载这份订阅，已保留原线路。")
 
@@ -750,10 +796,14 @@ def remove_source(label=None):
 
 
 def deactivate():
-    import system_proxy
     if not stopped():
         systemctl("disable", "--now")
-        system_proxy.direct(force=True)
+        if platform_ops.IS_WINDOWS:
+            import win_proxy
+            win_proxy.direct(force=True)
+        else:
+            import system_proxy
+            system_proxy.direct(force=True)
     (directory() / "source.json").unlink(missing_ok=True)
     (directory() / "engine.json").unlink(missing_ok=True)
     (directory() / UPLINK_FILE).unlink(missing_ok=True)
@@ -774,18 +824,19 @@ def profile_id(doc, engine):
 
 
 def resolve_relay(host, iface):
-    # Ask the physical link first, even when the desktop has a Fake-IP TUN.
-    for flag, addr_cls in (("-4", ipaddress.IPv4Address), ("-6", ipaddress.IPv6Address)):
-        try:
-            answer = subprocess.check_output(["resolvectl", "--legend=no", flag, "-i", iface,
-                                              "query", "--", host], timeout=4, stderr=subprocess.DEVNULL, text=True)
-            for field in answer.split():
-                try:
-                    return str(addr_cls(field.split("%", 1)[0]))
-                except ValueError:
-                    continue
-        except (OSError, subprocess.SubprocessError):
-            pass
+    if not platform_ops.IS_WINDOWS:
+        # Ask the physical link first, even when the desktop has a Fake-IP TUN.
+        for flag, addr_cls in (("-4", ipaddress.IPv4Address), ("-6", ipaddress.IPv6Address)):
+            try:
+                answer = subprocess.check_output(["resolvectl", "--legend=no", flag, "-i", iface,
+                                                  "query", "--", host], timeout=4, stderr=subprocess.DEVNULL, text=True)
+                for field in answer.split():
+                    try:
+                        return str(addr_cls(field.split("%", 1)[0]))
+                    except ValueError:
+                        continue
+            except (OSError, subprocess.SubprocessError):
+                pass
     infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
     infos.sort(key=lambda item: item[0] != socket.AF_INET)
     return infos[0][4][0]
@@ -793,7 +844,7 @@ def resolve_relay(host, iface):
 
 class Inventory(control.RouteInventory):
     def resolve(self, host):
-        if self.engine == "sing-box":
+        if self.engine == "sing-box" or platform_ops.IS_WINDOWS:
             return resolve_relay(host, self.uplink)
         return super().resolve(host)
 
@@ -838,8 +889,8 @@ def change_engine(doc, name, choices, selected=None, verify=None, replacements=N
     if selected:
         group, node = selected
         desired[group] = node
-    new = {"name":name}
-    if name == "sing-box":
+    new = {"name": name}
+    if name == "sing-box" or platform_ops.IS_WINDOWS:
         new.update(singbox.private_controller(), choices=desired)
     with rendered_file(doc, new) as f:
         check_file(f.name, new)

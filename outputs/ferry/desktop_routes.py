@@ -1,7 +1,7 @@
 """Offline mainland and LAN routing for the two independent proxy engines."""
-from pathlib import Path
+import platform_ops
 
-RULE_DIR = Path(__file__).resolve().parent / "rules"
+RULE_DIR = platform_ops.resource_dir() / "rules"
 LOCAL_DOMAINS = ("localhost", "local", "lan", "home.arpa")
 LOCAL_NETS = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
               "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10")

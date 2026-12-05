@@ -8,6 +8,7 @@ import threading
 import time
 
 import control
+import platform_ops
 import storage
 import subscription
 
@@ -67,10 +68,10 @@ class FaultListener:
                 continue
             state = subscription.engine_state()
             credential = None
-            if state["name"] == "sing-box":
-                args = ["--config","-", f"http://127.0.0.1:{state['port']}/logs?level=warning"]
+            if state["name"] == "sing-box" or (platform_ops.IS_WINDOWS and state.get("port") and state.get("secret")):
+                args = ["--config", "-", f"http://127.0.0.1:{state['port']}/logs?level=warning"]
                 credential = ('header = "Authorization: Bearer ' + state["secret"] + '"\n').encode()
-            elif subscription.sock_path().is_socket():
+            elif not platform_ops.IS_WINDOWS and subscription.sock_path().is_socket():
                 args = ["--unix-socket", str(subscription.sock_path()), "http://localhost/logs?level=warning"]
             else:
                 stop.wait(2)
@@ -80,8 +81,8 @@ class FaultListener:
             try:
                 # The core exposes newline-delimited JSON over local HTTP. Poll
                 # the child only for shutdown; a quiet log stays subscribed.
-                with subprocess.Popen(["curl","-q","-fsSN", *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, bufsize=0) as reader:
+                with subprocess.Popen(["curl", "-q", "-fsSN", *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, bufsize=0, **platform_ops.popen_kwargs()) as reader:
                     try:
                         if credential:
                             reader.stdin.write(credential)

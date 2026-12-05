@@ -4,10 +4,7 @@ from pathlib import Path
 import subprocess
 from urllib.parse import parse_qs, urlsplit
 
-import gi
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf, GLib
-
+import platform_ops
 from control import ControlError
 
 
@@ -27,12 +24,14 @@ def subscription_url(payload):
     raise ControlError("二维码中没有有效的 HTTP 或 HTTPS 订阅链接。")
 
 
-def decode(pixbuf):
-    binary = Path(__file__).resolve().parent / "runtime/qr-decode"
+def decode_pixels(width, height, channels, stride, pixels):
+    name = "qr-decode.exe" if platform_ops.IS_WINDOWS else "qr-decode"
+    binary = platform_ops.resource_dir() / "runtime" / name
     try:
-        result = subprocess.run([str(binary), str(pixbuf.get_width()), str(pixbuf.get_height()),
-                                 str(pixbuf.get_n_channels()), str(pixbuf.get_rowstride())],
-                                input=pixbuf.get_pixels(), capture_output=True, timeout=4)
+        result = subprocess.run([str(binary), str(width), str(height),
+                                 str(channels), str(stride)],
+                                input=pixels, capture_output=True, timeout=4,
+                                **platform_ops.popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         raise ControlError("二维码识别工具不可用，请检查安装包。") from None
     if result.returncode == 2:
@@ -44,27 +43,57 @@ def decode(pixbuf):
     return subscription_url(result.stdout)
 
 
+def decode(pixbuf):
+    return decode_pixels(pixbuf.get_width(), pixbuf.get_height(),
+                         pixbuf.get_n_channels(), pixbuf.get_rowstride(),
+                         pixbuf.get_pixels())
+
+
+def _decode_image_qt(path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    img = QImage(str(path))
+    if img.isNull():
+        raise ControlError("无法读取二维码图片。")
+    if max(img.width(), img.height()) > 3200:
+        img = img.scaled(3200, 3200, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
+    raw = bytes(rgba.constBits())[:rgba.bytesPerLine() * rgba.height()]
+    return decode_pixels(rgba.width(), rgba.height(), 4, rgba.bytesPerLine(), raw)
+
+
 def image_url(path):
     if not path or not Path(path).is_file():
         raise ControlError("请选择二维码图片文件。")
-    try:
-        fmt, width, height = GdkPixbuf.Pixbuf.get_file_info(str(path))
-        if not fmt or fmt.get_name() not in ("png", "jpeg") or min(width,height) <= 0:
-            raise ControlError("请选择 PNG 或 JPEG 二维码图片。")
-        scale = min(1, 3200 / max(width,height))
-        image = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), max(1, round(width*scale)),
-                                                        max(1, round(height*scale)), True)
-    except GLib.Error:
-        raise ControlError("无法读取二维码图片。") from None
-    url = decode(image)
+    if platform_ops.IS_WINDOWS:
+        url = _decode_image_qt(path)
+    else:
+        try:
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf, GLib
+            fmt, width, height = GdkPixbuf.Pixbuf.get_file_info(str(path))
+            if not fmt or fmt.get_name() not in ("png", "jpeg") or min(width, height) <= 0:
+                raise ControlError("请选择 PNG 或 JPEG 二维码图片。")
+            scale = min(1, 3200 / max(width, height))
+            image = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), max(1, round(width * scale)),
+                                                            max(1, round(height * scale)), True)
+            url = decode(image)
+        except ImportError:
+            url = _decode_image_qt(path)
+        except Exception as err:
+            if isinstance(err, ControlError):
+                raise
+            raise ControlError("无法读取二维码图片。") from None
     if not url:
         raise ControlError("没有识别到二维码，请使用清晰、完整的二维码图片。")
     return url
 
 
 def scan_camera(parent):
+    import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk
+    from gi.repository import GLib, Gtk
     try:
         gi.require_version("Gst", "1.0")
         from gi.repository import Gst

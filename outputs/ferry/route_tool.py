@@ -22,6 +22,7 @@ from core_recovery import (
     reset_core_reports,
     test_engine,
 )
+import platform_ops
 import power
 import probe
 import ranking
@@ -89,7 +90,7 @@ def set_scheduled(enabled):
     with power.operation_lock(), settings_lock():
         previous = scheduled_enabled()
         save_json("schedule.json", {"enabled": bool(enabled)})
-        if subscription.stopped():
+        if subscription.stopped() or platform_ops.IS_WINDOWS:
             return
         action = "enable" if enabled else "disable"
         try:
@@ -623,14 +624,14 @@ def run_scan(force=False, observe=False, preset=None, wait=False, scheduled=Fals
     return True
 
 
-def watch_faults():
+def watch_faults(stop=None):
     from model_faults import ModelFaultTail
 
     tail = None
     watched = None
     attempts = {}
     next_check = 0
-    while True:
+    while stop is None or not stop.is_set():
         prefs = preferences()
         generation = selection() if scheduled_enabled() else None
         independent = generation is not None and subscription.enabled()
@@ -669,28 +670,40 @@ def watch_faults():
                     print(f"{PRESETS[service].title} 后台复测未完成（{type(err).__name__}）", file=sys.stderr, flush=True)
         else:
             attempts.clear()
-        time.sleep(2)
+        if stop is not None:
+            stop.wait(2)
+        else:
+            time.sleep(2)
+
+
+def _desktop_proxy():
+    if platform_ops.IS_WINDOWS:
+        import win_proxy
+        return win_proxy
+    import system_proxy
+    return system_proxy
 
 
 def desktop_operation(action, preset=None):
-    import system_proxy
+    proxy = _desktop_proxy()
     if action == "guard":
         # systemd starts this after the service stops, including normal core handovers.
-        if not system_proxy.backup():
+        if not proxy.backup():
             return ""
         time.sleep(10)
         with scan_lock(wait=True):
-            if not system_proxy.backup():
+            if not proxy.backup():
                 return ""
             try:
                 subscription.desktop_ready()
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-                return system_proxy.direct()
-            system_proxy.claim()
+                return proxy.direct()
+            proxy.claim()
         return ""
     if action == "status":
-        return {"on": "已接管 GNOME 系统代理", "off": "尚未接管 GNOME 系统代理",
-                "external": "系统代理已被其他程序修改"}[system_proxy.status()]
+        label = "Windows" if platform_ops.IS_WINDOWS else "GNOME"
+        return {"on": f"已接管 {label} 系统代理", "off": f"尚未接管 {label} 系统代理",
+                "external": "系统代理已被其他程序修改"}[proxy.status()]
     if action in ("on", "off"):
         power.set_running(action == "on")
         return "代理已启动。" if action == "on" else "代理已停止，已切换为直连。"
@@ -747,10 +760,10 @@ def change_source(action, url=None, label=None):
                 if warning:
                     message += " " + warning
             elif not previous:
-                import system_proxy
+                proxy = _desktop_proxy()
                 try:
-                    desktop_message = system_proxy.claim()
-                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, system_proxy.GLib.Error):
+                    desktop_message = proxy.claim()
+                except Exception:
                     desktop_message = "订阅已保存，后台将重试接管系统代理。"
                 if desktop_message:
                     message += " · " + desktop_message
@@ -804,6 +817,10 @@ def select_node(target, generation, context, signature):
 
 
 def start_worker():
+    if platform_ops.IS_WINDOWS:
+        import win_supervisor
+        win_supervisor.get_supervisor().wake_worker()
+        return
     subprocess.run(["systemctl", "--user", "start", "--no-block", "ferry.service"], check=True, timeout=10)
 
 
