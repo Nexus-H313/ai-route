@@ -48,7 +48,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           curl -fL --retry 3 -o "$tmp/mihomo.gz" \
             https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-amd64-compatible-v1.19.33.gz
-          (cd "$tmp" && echo '386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b  mihomo.gz' | sha256sum -c -)
+          (cd "$tmp" && echo '386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6  mihomo.gz' | sha256sum -c -)
           gzip -dc "$tmp/mihomo.gz" > "$tmp/mihomo"
           curl -fL --retry 3 -o "$tmp/sing-box.tar.gz" \
             https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64.tar.gz
