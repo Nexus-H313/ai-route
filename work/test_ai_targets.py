@@ -9,7 +9,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "outputs/gemini-route"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "outputs/ferry"))
 import route_tool as routes
 
 
@@ -210,7 +210,7 @@ class TargetTests(unittest.TestCase):
         self.assertTrue(routes.read_json("schedule.json")["enabled"])
         self.assertIn("enable",self.systemctl.call_args.args[0])
         self.assertIn("--now",self.systemctl.call_args.args[0])
-        self.assertIn("gemini-route.timer",self.systemctl.call_args.args[0])
+        self.assertIn("ferry.timer",self.systemctl.call_args.args[0])
         routes.select_preset("openai")
         self.scan(wait=True)
         self.discover.assert_not_called()

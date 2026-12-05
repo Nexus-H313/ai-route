@@ -73,7 +73,7 @@ def _handle_http_error(err):
 
 
 def _make_request(url):
-    return Request(url, headers={"User-Agent": "clash.meta/ai-route", "Accept-Encoding": "identity"})
+    return Request(url, headers={"User-Agent": "clash.meta/ferry", "Accept-Encoding": "identity"})
 
 
 def download(url, *, usage=None, open_fn=urlopen, local_proxy=None):

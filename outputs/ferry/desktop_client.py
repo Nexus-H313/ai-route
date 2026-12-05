@@ -6,7 +6,8 @@ import sys
 import tempfile
 
 
-GENERATED = "# Desktop entry managed by ai-route for the system Antigravity launcher\n"
+GENERATED = "# Desktop entry managed by ferry for the system Antigravity launcher\n"
+LEGACY_GENERATED = "# Desktop entry managed by ai-route for the system Antigravity launcher\n"
 
 
 def exec_prefix():
@@ -16,14 +17,23 @@ def exec_prefix():
     return '/usr/bin/python3 "' + arg.replace("\\", "\\\\").replace("%", "%%") + '" launch '
 
 
+def _strip_prefix(command, prefix):
+    if command.startswith(prefix):
+        return command[len(prefix):]
+    # Also strip a legacy wrapper path when upgrading from ~/.local/share/gemini-route.
+    marker = '/desktop_client.py" launch '
+    if command.startswith('/usr/bin/python3 "') and marker in command:
+        _, _, rest = command.partition(marker)
+        return rest
+    return command
+
+
 def rewrite(text, active):
     prefix = exec_prefix()
     result = []
     for line in text.splitlines(keepends=True):
         if line.startswith("Exec="):
-            command = line[len("Exec="):]
-            if command.startswith(prefix):
-                command = command[len(prefix):]
+            command = _strip_prefix(line[len("Exec="):], prefix)
             line = "Exec=" + (prefix if active else "") + command
         result.append(line)
     return "".join(result)
@@ -55,7 +65,7 @@ def sync_entries(user_dir, system_dirs, active):
             continue
         try:
             original = local.read_text(encoding="utf-8") if local.is_file() else ""
-            overlay = original.startswith(GENERATED)
+            overlay = original.startswith((GENERATED, LEGACY_GENERATED))
             source = next((p for p in paths if p != local), None) if overlay or not original else local
             if source is None or (source != local and not active):
                 if overlay:

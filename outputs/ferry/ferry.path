@@ -1,0 +1,10 @@
+[Unit]
+Description=Run a queued AI route check
+
+[Path]
+PathExists=%h/.local/state/ferry/request-full
+PathExists=%h/.local/state/ferry/request-claude-check
+Unit=ferry.service
+
+[Install]
+WantedBy=default.target

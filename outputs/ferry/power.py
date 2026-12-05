@@ -9,8 +9,8 @@ import subscription
 import system_proxy
 
 
-PATH_UNIT = "gemini-route.path"
-TIMER_UNIT = "gemini-route.timer"
+PATH_UNIT = "ferry.path"
+TIMER_UNIT = "ferry.timer"
 
 
 def managed_unit():
@@ -72,7 +72,7 @@ def stop_services():
 
     # Stop the producers before taking the scan lock held by a full check.
     attempt(units, "disable", "--now", PATH_UNIT, TIMER_UNIT)
-    attempt(units, "stop", "gemini-route.service", "gemini-route-scheduled.service")
+    attempt(units, "stop", "ferry.service", "ferry-scheduled.service")
     with storage.scan_lock(wait=True), subscription.source_lock():
         stopped = attempt(subscription.systemctl, "disable", "--now")
         if stopped or runtime_state(subscription.UNIT) in ("stopped", "failed"):

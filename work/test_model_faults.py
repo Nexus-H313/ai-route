@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/gemini-route"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/ferry"))
 import model_faults as model
 
 

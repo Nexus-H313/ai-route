@@ -93,7 +93,7 @@ def set_scheduled(enabled):
             return
         action = "enable" if enabled else "disable"
         try:
-            subprocess.run(["systemctl", "--user", action, "--now", "gemini-route.timer"],
+            subprocess.run(["systemctl", "--user", action, "--now", "ferry.timer"],
                            check=True, timeout=10, capture_output=True)
         except (OSError, subprocess.SubprocessError) as err:
             save_json("schedule.json", {"enabled": previous})
@@ -804,7 +804,7 @@ def select_node(target, generation, context, signature):
 
 
 def start_worker():
-    subprocess.run(["systemctl", "--user", "start", "--no-block", "gemini-route.service"], check=True, timeout=10)
+    subprocess.run(["systemctl", "--user", "start", "--no-block", "ferry.service"], check=True, timeout=10)
 
 
 def request_full(preset=None):

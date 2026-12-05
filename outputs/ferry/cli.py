@@ -1,4 +1,4 @@
-"""Command-line interface and status summary for Ferry / ai-route."""
+"""Command-line interface and status summary for Ferry."""
 import argparse
 import subprocess
 import sys

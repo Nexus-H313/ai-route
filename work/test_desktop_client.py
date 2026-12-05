@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/gemini-route"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/ferry"))
 import desktop_client as client
 import subscription
 import system_proxy

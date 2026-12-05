@@ -139,7 +139,7 @@ def _listeners(nodes, addresses, interface, binary):
     # The private temporary directory holds only core cache files. The actual
     # proxy definitions and per-scan listener password are kept in an anonymous fd.
     with contextlib.ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="gemini-route-"))
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="ferry-"))
         ports = {}
         token = secrets.token_hex(14)
         with contextlib.ExitStack() as reservations:
@@ -148,7 +148,7 @@ def _listeners(nodes, addresses, interface, binary):
                 handle.bind(("127.0.0.1", 0))
                 port = handle.getsockname()[1]
                 ports[name] = port
-            fd = os.memfd_create("gemini-route-config", os.MFD_CLOEXEC)
+            fd = os.memfd_create("ferry-config", os.MFD_CLOEXEC)
             output = stack.enter_context(os.fdopen(fd, "w+", encoding="utf-8"))
             if Path(binary).name == "sing-box":
                 config = singbox.probes(nodes, addresses, ports, token, interface)

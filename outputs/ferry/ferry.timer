@@ -1,11 +1,11 @@
 [Unit]
 Description=Check the selected AI service routes every 10 minutes
-Wants=gemini-route-watch.service gemini-route-dial.service
+Wants=ferry-watch.service ferry-dial.service
 
 [Timer]
 OnCalendar=*-*-* *:00/10:00
 AccuracySec=15s
-Unit=gemini-route-scheduled.service
+Unit=ferry-scheduled.service
 
 [Install]
 WantedBy=timers.target

@@ -59,9 +59,9 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
         self.set_titlebar(header)
         # Keep a single left-aligned title alongside the controls in the titlebar.
         header.set_custom_title(Gtk.Box())
-        icon_path = str(Path(__file__).with_name("ai-route.png"))
+        icon_path = str(Path(__file__).with_name("ferry.png"))
         self.set_icon_from_file(icon_path)
-        vector_icon = Gio.FileIcon.new(Gio.File.new_for_path(str(Path(__file__).with_name("ai-route.svg"))))
+        vector_icon = Gio.FileIcon.new(Gio.File.new_for_path(str(Path(__file__).with_name("ferry.svg"))))
         logo = Gtk.Image.new_from_gicon(vector_icon, Gtk.IconSize.BUTTON)
         logo.set_pixel_size(33)
         self.brand = Gtk.Box(spacing=7)
@@ -741,9 +741,9 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
 
 def show():
     GLib.set_application_name(APP_NAME)
-    GLib.set_prgname("local.gemini.RouteMonitor")
-    Gdk.set_program_class("local.gemini.RouteMonitor")
-    app = Gtk.Application(application_id="local.gemini.RouteMonitor")
+    GLib.set_prgname("local.ferry.App")
+    Gdk.set_program_class("local.ferry.App")
+    app = Gtk.Application(application_id="local.ferry.App")
     def activate(application):
         windows = application.get_windows()
         if windows:

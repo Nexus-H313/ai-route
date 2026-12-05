@@ -1,6 +1,6 @@
 from pathlib import Path
 import sys
-sys.path.insert(0, str(Path('outputs/gemini-route').resolve()))
+sys.path.insert(0, str(Path('outputs/ferry').resolve()))
 import browser_check as b
 
 partial = b._net_report({'score':None,'dns':'检测中','udp':'检测中','props':{'地区':'—'}})

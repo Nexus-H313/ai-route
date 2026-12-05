@@ -38,13 +38,13 @@ SERVICE_DOMAINS = {
     "claude": ("claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com"),
     "openai": ("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"),
 }
-UNIT = "gemini-route-proxy.service"
+UNIT = "ferry-proxy.service"
 UPLINK_FILE = "uplink.json"
 
 
 def directory():
     base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
-    return Path(base) / "gemini-route/subscription"
+    return Path(base) / "ferry/subscription"
 
 
 def saved_port():
@@ -100,7 +100,7 @@ def source_lock():
 
 def sock_path():
     base = os.environ.get("XDG_RUNTIME_DIR")
-    return private_dir(Path(base) / "ai-route" if base else directory()) / "core.sock"
+    return private_dir(Path(base) / "ferry" if base else directory()) / "core.sock"
 
 
 def load():
@@ -329,7 +329,7 @@ def serve():
     choose_port(state)
     info = current_uplink()
     write_private(UPLINK_FILE, info)
-    fd = os.memfd_create("ai-route-proxy")
+    fd = os.memfd_create("ferry-proxy")
     with os.fdopen(fd, "w") as f:
         write_config(f, doc, state, uplink=info)
         os.lseek(fd, 0, os.SEEK_SET)

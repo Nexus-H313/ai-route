@@ -106,11 +106,11 @@ def _browser(proxy=None):
                    if (p := shutil.which(name))), None)
     if not binary:
         raise PageError("未安装 Chrome 或 Chromium")
-    with tempfile.TemporaryDirectory(prefix="ai-route-browser-") as directory:
+    with tempfile.TemporaryDirectory(prefix="ferry-browser-") as directory:
         # On Linux Chromium reads debugging commands on fd 3 and replies on fd 4.
         # The shell only maps descriptors; path arguments are passed separately.
         args = ["/bin/sh","-c",'exec 3<&0 4>&1; exec </dev/null >/dev/null; exec "$@"',
-                "ai-route-browser", binary, "--remote-debugging-pipe","--headless",
+                "ferry-browser", binary, "--remote-debugging-pipe","--headless",
                 "--user-data-dir="+directory,"--no-first-run","--no-default-browser-check"]
         if proxy:
             port, token = proxy

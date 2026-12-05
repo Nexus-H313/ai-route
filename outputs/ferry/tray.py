@@ -28,7 +28,7 @@ def attach(window):
     application = window.get_application()
     icon = application.get_application_id()
     if not icon or not Gtk.IconTheme.get_default().has_icon(icon):
-        icon = str(Path(__file__).with_name("ai-route.png").resolve())
+        icon = str(Path(__file__).with_name("ferry.png").resolve())
     indicator = backend.Indicator.new("ferry", icon, backend.IndicatorCategory.APPLICATION_STATUS)
     indicator.set_title(window.get_title())
     menu = Gtk.Menu()

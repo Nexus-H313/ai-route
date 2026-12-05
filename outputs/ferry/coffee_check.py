@@ -40,7 +40,7 @@ def _retry_seconds(value):
 
 def _cooldown_file(host):
     base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return base / "gemini-route" / "netcoffee-cooldowns" / host
+    return base / "ferry" / "netcoffee-cooldowns" / host
 
 
 def _backoff(host, delay=None):

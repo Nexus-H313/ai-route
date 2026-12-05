@@ -36,7 +36,7 @@ jobs:
       - name: Fetch and verify bundled proxy cores
         run: |
           set -eu
-          cd outputs/gemini-route/runtime
+          cd outputs/ferry/runtime
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           curl -fL --retry 3 -o "$tmp/mihomo.gz" \
@@ -62,11 +62,11 @@ jobs:
       - name: Package release archive
         run: |
           set -eu
-          tar -czf ai-route-linux-x86_64.tar.gz \
+          tar -czf ferry-linux-x86_64.tar.gz \
             --exclude='__pycache__' \
             --exclude='*.pyc' \
-            -C outputs gemini-route
-          sha256sum ai-route-linux-x86_64.tar.gz > SHA256SUMS.txt
+            -C outputs ferry
+          sha256sum ferry-linux-x86_64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -75,14 +75,14 @@ jobs:
         run: |
           set -eu
           tag="${GITHUB_REF_NAME}"
-          notes=$(printf 'Linux x86-64 安装包内含经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n解压后运行 `./install.sh`，然后从应用菜单启动 **Ferry** 或执行 `ai-route gui`。')
+          notes=$(printf 'Ferry Linux x86-64 安装包内含经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n解压后运行 `cd ferry && ./install.sh`，然后从应用菜单启动 **Ferry** 或执行 `ferry gui`。旧版 `gemini-route` 的订阅、历史与设置会在安装时自动迁移。')
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" ai-route-linux-x86_64.tar.gz SHA256SUMS.txt --clobber
+            gh release upload "$tag" ferry-linux-x86_64.tar.gz SHA256SUMS.txt --clobber
           else
             gh release create "$tag" \
-              ai-route-linux-x86_64.tar.gz \
+              ferry-linux-x86_64.tar.gz \
               SHA256SUMS.txt \
-              --title "${tag} — Linux x86-64" \
+              --title "Ferry ${tag} — Linux x86-64" \
               --notes "$notes" \
               --generate-notes
           fi

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/gemini-route"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/ferry"))
 import route_tool
 import subscription_stats as stats
 
@@ -18,15 +18,15 @@ class SubscriptionStatsTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         env = patch.dict(os.environ, XDG_STATE_HOME=str(root))
-        state = patch.object(route_tool, "STATE", root/"gemini-route")
+        state = patch.object(route_tool, "STATE", root/"ferry")
         env.start()
         self.addCleanup(env.stop)
         state.start()
         self.addCleanup(state.stop)
         self.cat = SimpleNamespace(stamp=1, owners={"node":"one", "other":"two"},
                                    labels={"one":"订阅 A", "two":"订阅 B"}, web="AI-ROUTE-WEB")
-        (root / "gemini-route/subscription").mkdir(parents=True)
-        (root / "gemini-route/subscription/source.json").write_text("{}")
+        (root / "ferry/subscription").mkdir(parents=True)
+        (root / "ferry/subscription/source.json").write_text("{}")
         self.now = int(datetime.now().replace(hour=12, minute=0, second=0).timestamp())
         self.store = stats.Recorder()
         self.addCleanup(lambda: self.store.close())

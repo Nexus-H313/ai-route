@@ -4,6 +4,6 @@ Description=Watch for Antigravity installs and desktop proxy changes
 PathChanged=%h/.local/share/applications
 PathChanged=/usr/local/share/applications
 PathChanged=/usr/share/applications
-PathChanged=%h/.local/state/gemini-route/subscription/desktop-proxy.json
+PathChanged=%h/.local/state/ferry/subscription/desktop-proxy.json
 [Install]
 WantedBy=default.target

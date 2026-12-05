@@ -1,10 +1,10 @@
 [Unit]
 Description=Recheck AI routes on Antigravity connection errors
-PartOf=gemini-route.timer
+PartOf=ferry.timer
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/route_tool.py" watch-faults
+ExecStart=/usr/bin/python3 "%h/.local/share/ferry/route_tool.py" watch-faults
 Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=on-failure
 RestartSec=5s

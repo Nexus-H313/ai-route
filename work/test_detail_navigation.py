@@ -15,7 +15,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(Path(os.environ.get("AI_ROUTE_TEST_APP", ROOT/"outputs/gemini-route"))))
+sys.path.insert(0, str(Path(os.environ.get("AI_ROUTE_TEST_APP", ROOT/"outputs/ferry"))))
 import route_tool
 import window
 

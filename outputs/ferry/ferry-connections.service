@@ -1,0 +1,13 @@
+[Unit]
+Description=AI route recent application connections
+BindsTo=ferry-proxy.service
+PartOf=ferry-proxy.service
+After=ferry-proxy.service
+
+[Service]
+ExecStart=/usr/bin/python3 "%h/.local/share/ferry/connection_history.py"
+Restart=on-failure
+RestartSec=4
+Nice=5
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1

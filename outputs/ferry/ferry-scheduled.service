@@ -3,7 +3,7 @@ Description=Scheduled AI route measurement
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/route_tool.py" tick
+ExecStart=/usr/bin/python3 "%h/.local/share/ferry/route_tool.py" tick
 Environment=PYTHONDONTWRITEBYTECODE=1
 Nice=8
 UMask=0077

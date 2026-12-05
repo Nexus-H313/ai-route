@@ -14,7 +14,7 @@ import ranking
 import subscription
 from targets import PRESETS
 
-DEFAULT_STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "gemini-route"
+DEFAULT_STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ferry"
 STATE = DEFAULT_STATE
 
 # The first entry is also the default for installations without this file.

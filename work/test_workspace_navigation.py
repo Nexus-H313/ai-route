@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import gi
 gi.require_version("Gtk","3.0")
 from gi.repository import Gio, GLib, Gtk
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"outputs/gemini-route"))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"outputs/ferry"))
 import window
 import route_tool as routes
 import subscription
@@ -39,7 +39,7 @@ class WorkspaceNavigation(unittest.TestCase):
         self.addCleanup(st.close)
         temp=st.enter_context(tempfile.TemporaryDirectory())
         st.enter_context(patch.dict(os.environ,XDG_STATE_HOME=temp))
-        st.enter_context(patch.object(routes,"STATE",Path(temp)/"gemini-route"))
+        st.enter_context(patch.object(routes,"STATE",Path(temp)/"ferry"))
         self.runtime = st.enter_context(patch.object(routes.power, "runtime_state", return_value="running"))
         self.start=st.enter_context(patch.object(routes,"start_worker"))
         self.apply=st.enter_context(patch.object(routes,"change_source",return_value="更新完成"))

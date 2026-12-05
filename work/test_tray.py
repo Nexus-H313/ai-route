@@ -7,7 +7,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, Gtk
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/gemini-route"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs/ferry"))
 import tray
 
 

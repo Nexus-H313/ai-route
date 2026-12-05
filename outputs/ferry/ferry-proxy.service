@@ -1,0 +1,16 @@
+[Unit]
+Description=AI route subscription proxy
+Wants=ferry-connections.service ferry-desktop-watch.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 "%h/.local/share/ferry/subscription.py"
+ExecStartPost=/usr/bin/python3 "%h/.local/share/ferry/subscription.py" confirm-port ${MAINPID}
+ExecStopPost=-/usr/bin/systemctl --user start --no-block ferry-desktop-guard.service
+Restart=on-failure
+RestartSec=4
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=default.target

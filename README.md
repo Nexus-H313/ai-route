@@ -1,6 +1,6 @@
 # Ferry
 
-<img src="outputs/gemini-route/ai-route.svg" alt="Ferry 应用图标" width="72" height="72">
+<img src="outputs/ferry/ferry.svg" alt="Ferry 应用图标" width="72" height="72">
 
 Linux 桌面工具，合并多份 Clash / Mihomo 订阅，为 Gemini（含 Antigravity）、Claude 和 GPT（含 Codex）分别检测和选择主备线路。每台电脑按自己的网络情况评分。普通换线作用于新连接，已中断的模型输出需要客户端重试。
 
@@ -13,22 +13,22 @@ Linux 桌面工具，合并多份 Clash / Mihomo 订阅，为 Gemini（含 Antig
 从 [Releases](https://github.com/Nexus-H313/ai-route/releases) 下载 Linux x86-64 安装包。在带用户级 systemd 的 Ubuntu 桌面上解压安装：
 
 ```sh
-tar -xzf ai-route-linux-x86_64.tar.gz
-cd gemini-route
+tar -xzf ferry-linux-x86_64.tar.gz
+cd ferry
 ./install.sh
-ai-route gui
+ferry gui
 ```
 
-打开「订阅管理」，自行选择 URL、本地 YAML 文件或二维码。二维码可从图片识别，也可使用摄像头扫描。全新 GNOME 桌面点击「启动代理」后会接管系统代理，从收藏栏启动 Antigravity 即可。运行期间其他程序改动系统代理时，Ferry 会自动重新接管；切换 Wi-Fi / 有线出口或 DNS 时，独立代理也会自动重载并保留当前选线。三种 AI 服务优先按各自的线路分流，局域网和命中中国大陆规则的目标直连，其余流量默认跟随 Gemini，也可改选 GPT/Codex 或 Claude。在「本地代理」页可复制 HTTP / SOCKS5 地址。首选端口为 `8899`，被占用时自动选择并记住备用端口。关闭窗口后后台检测仍会运行。支持格式、依赖和选线规则见[使用说明](outputs/gemini-route/使用说明.md)。
+打开「订阅管理」，自行选择 URL、本地 YAML 文件或二维码。二维码可从图片识别，也可使用摄像头扫描。全新 GNOME 桌面点击「启动代理」后会接管系统代理，从收藏栏启动 Antigravity 即可。运行期间其他程序改动系统代理时，Ferry 会自动重新接管；切换 Wi-Fi / 有线出口或 DNS 时，独立代理也会自动重载并保留当前选线。三种 AI 服务优先按各自的线路分流，局域网和命中中国大陆规则的目标直连，其余流量默认跟随 Gemini，也可改选 GPT/Codex 或 Claude。在「本地代理」页可复制 HTTP / SOCKS5 地址。首选端口为 `8899`，被占用时自动选择并记住备用端口。关闭窗口后后台检测仍会运行。支持格式、依赖和选线规则见[使用说明](outputs/ferry/使用说明.md)。
 
 ## 从源码运行
 
-源码在 `outputs/gemini-route/`，回归测试在 `work/`。安装包已包含经过校验的 Mihomo 和 sing-box。直接从 Git 检出时，可在仓库根目录按下面的步骤取回相同版本：
+源码在 `outputs/ferry/`，回归测试在 `work/`。安装包已包含经过校验的 Mihomo 和 sing-box。直接从 Git 检出时，可在仓库根目录按下面的步骤取回相同版本：
 
 ```sh
 (
   set -eu
-  cd outputs/gemini-route/runtime
+  cd outputs/ferry/runtime
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   curl -fL --retry 2 -o "$tmp/mihomo.gz" https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-amd64-compatible-v1.19.33.gz
@@ -42,7 +42,7 @@ ai-route gui
   install -m 755 "$tmp/sing-box" ./sing-box
   install -m 755 "$tmp/mihomo" ./mihomo
 )
-./outputs/gemini-route/install.sh
+./outputs/ferry/install.sh
 ```
 
-在仓库根目录运行 `./work/run-tests.sh`。测试使用 Xvfb、独立 D-Bus 会话和隔离的模拟网络出口，GTK 测试窗口只出现在虚拟显示器里，不依赖宿主机外网或默认路由。测试机需要 `xvfb`、`xauth` 和 `dbus-run-session`。第三方组件的出处和许可证见[内核](outputs/gemini-route/runtime/来源.md)和[品牌标志](outputs/gemini-route/brand/SOURCES.md)。
+在仓库根目录运行 `./work/run-tests.sh`。测试使用 Xvfb、独立 D-Bus 会话和隔离的模拟网络出口，GTK 测试窗口只出现在虚拟显示器里，不依赖宿主机外网或默认路由。测试机需要 `xvfb`、`xauth` 和 `dbus-run-session`。第三方组件的出处和许可证见[内核](outputs/ferry/runtime/来源.md)和[品牌标志](outputs/ferry/brand/SOURCES.md)。

@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import yaml
 
-SRC = Path(__file__).resolve().parents[1] / "outputs/gemini-route"
+SRC = Path(__file__).resolve().parents[1] / "outputs/ferry"
 sys.path.insert(0, str(SRC))
 import control
 import pool_faults
@@ -75,7 +75,7 @@ class SubscriptionTest(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, XDG_RUNTIME_DIR=self.temp))
-        self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp)/"gemini-route"))
+        self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp)/"ferry"))
         # These tests exercise an explicitly enabled proxy and its live cores.
         sub.write_private("power.json", {"enabled": True})
         self.start = self.stack.enter_context(patch.object(route_tool, "start_worker"))
