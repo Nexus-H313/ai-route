@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签名（例如 v0.3.0）'
+        required: true
+        default: 'v0.3.0'
 
 permissions:
   contents: write
@@ -26,6 +32,7 @@ jobs:
             gir1.2-gtk-3.0 \
             gsettings-desktop-schemas \
             iproute2 \
+            librsvg2-common \
             python3-dbus \
             python3-gi \
             python3-gi-cairo \
@@ -72,9 +79,10 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -eu
-          tag="${GITHUB_REF_NAME}"
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
           notes=$(printf 'Ferry Linux x86-64 安装包内含经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n解压后运行 `cd ferry && ./install.sh`，然后从应用菜单启动 **Ferry** 或执行 `ferry gui`。旧版 `gemini-route` 的订阅、历史与设置会在安装时自动迁移。')
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" ferry-linux-x86_64.tar.gz SHA256SUMS.txt --clobber
