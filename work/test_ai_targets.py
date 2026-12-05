@@ -19,6 +19,7 @@ class TargetTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         temp = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.stack.enter_context(patch.object(routes, "STATE", pathlib.Path(temp)))
+        self.stack.enter_context(patch.object(routes.subscription, "directory", return_value=pathlib.Path(temp)/"subscription"))
         self.start_worker = self.stack.enter_context(patch.object(routes, "start_worker"))
         self.extra = self.stack.enter_context(patch.object(routes, "extra_checks"))
         self.discover = self.stack.enter_context(patch.object(routes.control, "discover", side_effect=self.inventory))
@@ -56,7 +57,8 @@ class TargetTests(unittest.TestCase):
                 dt = self.latency[preset][name]
                 row = {"preset":preset, "node":name}
                 for i,key in enumerate(routes.ENDPOINTS):
-                    row[key] = {"ok":True, "status":200, "seconds":dt+i*.05, "error":""}
+                    row[key] = ({"ok":True, "status":200, "seconds":dt+i*.05, "error":""}
+                                if dt is not None else {"ok":False, "status":0, "seconds":0, "error":"timeout"})
                 on_result(row)
         if transport and self.after_finalists:
             action = self.after_finalists
@@ -70,6 +72,49 @@ class TargetTests(unittest.TestCase):
     def click_and_scan(self):
         routes.request_full()
         self.scan(wait=True)
+
+    def test_full_scan_publishes_first_node_and_keeps_preview_during_review(self):
+        updates = []
+        save = routes.save_json
+        def capture(name, data):
+            if name == "progress.json":
+                updates.append(data)
+            save(name, data)
+        with patch.object(routes, "save_json", side_effect=capture):
+            self.click_and_scan()
+        first = next(r for r in updates if r.get("done") == 1)
+        self.assertTrue(first["full_scan"])
+        self.assertEqual(first["line_count"], 2)
+        self.assertEqual(len(first["recent"]), 1)
+        self.assertEqual(first["recent"][0]["samples"], 1)
+        review = next(r for r in updates if r["phase"] == "复核当前与候选线路" and r["done"] == 0)
+        self.assertTrue(review["full_scan"])
+        self.assertEqual(len(review["recent"]), 2)
+        self.assertFalse(routes.progress())
+
+    def test_failed_worker_start_releases_request_for_retry(self):
+        self.start_worker.side_effect = OSError()
+        with self.assertRaises(OSError):
+            routes.request_full("gemini")
+        self.assertFalse(routes.request_pending("gemini"))
+        self.start_worker.side_effect = None
+        routes.request_full("gemini")
+        self.assertTrue(routes.request_pending("gemini"))
+
+    def test_manual_request_preempts_background_probe_and_reaches_report(self):
+        routes.set_scheduled(True)
+        def background(nodes, *, on_result, **kwargs):
+            routes.request_full("gemini")
+            on_result({})  # No unfinished background sample should be committed.
+        with patch.object(routes.subscription, "enabled", return_value=True), patch.object(
+                routes.subscription, "refresh_if_due", return_value=""):
+            with patch.object(routes.probe, "measure", side_effect=background):
+                self.scan(scheduled=True, pool_target="claude")
+            self.assertTrue(routes.request_pending("gemini"))
+            self.assertFalse(routes.read_report("claude"))
+            self.scan(wait=True)
+            self.assertFalse(routes.request_pending("gemini"))
+            self.assertEqual(len(routes.read_report("gemini")["table"]),2)
 
     def test_browsing_between_targets_only_reads_cached_reports(self):
         routes.save_json("report-openai.json",{"preset":"openai","checked":1324})
@@ -262,14 +307,17 @@ class TargetTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertEqual(routes.get_preset(),"gemini")
 
-    def test_cooldown_crosses_targets_that_share_selector(self):
+    def test_switch_time_crosses_targets_that_share_selector(self):
+        self.latency["gemini"]["A"] = None
         self.scan(force=True)
         self.assertEqual(self.switches,[("gemini","A","B")])
+        switch_time = routes.read_json("state.json")["last_switch"]
         routes.select_preset("openai")
         self.click_and_scan()
         self.assertEqual(self.current, "B")
         self.assertEqual(len(self.switches), 1)
-        self.assertIn("驻留",routes.read_report("openai")["reason"])
+        self.assertEqual(routes.read_json("state-openai.json")["last_switch"], switch_time)
+        self.assertIn("保留当前主线",routes.read_report("openai")["reason"])
 
     def test_pick_from_compatibility_report_validates_then_holds(self):
         self.scan(force=True, observe=True)

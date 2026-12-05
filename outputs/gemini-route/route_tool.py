@@ -2,6 +2,7 @@
 """按选定的 AI 服务检测并优选线路。"""
 import argparse
 import contextlib
+import concurrent.futures
 import fcntl
 import hashlib
 import json
@@ -49,10 +50,10 @@ def save_json(name, data):
 
 
 @contextlib.contextmanager
-def settings_lock():
+def settings_lock(wait=True):
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (STATE / "settings.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
 
@@ -131,10 +132,10 @@ def request_pending(preset):
     return preset == active[0] and queued_request("request-full").get("selection") == list(active)
 
 
-def select_preset(preset):
+def select_preset(preset, *, wait=True):
     if preset not in PRESETS:
         raise ValueError("检测目标无效")
-    with settings_lock():
+    with settings_lock(wait=wait):
         if get_preset() == preset:
             return
         save_json("target.json",{"preset":preset,"generation":uuid.uuid4().hex})
@@ -145,6 +146,7 @@ def select_preset(preset):
 # The first entry is also the default for installations without this file.
 PREFERENCE_CHOICES = {
     "fault_checks": (True, False),
+    "auto_core": (True, False),
     "review_seconds": (60, 120, 300),
     "full_seconds": (3600, 1800, 7200),
     "manual_seconds": (3600, 1800, 900),
@@ -173,7 +175,8 @@ def set_preference(key, value):
 
 
 def scheduled_enabled():
-    return read_json("schedule.json").get("enabled") is True
+    saved = read_json("schedule.json")
+    return saved["enabled"] is True if "enabled" in saved else subscription.enabled()
 
 
 def set_scheduled(enabled):
@@ -191,6 +194,10 @@ def set_scheduled(enabled):
 
 class TargetChanged(Exception):
     """A newer selection superseded this scan."""
+
+
+class ManualScanQueued(Exception):
+    """A background probe yields its scan lock to a queued manual check."""
 
 
 def paused():
@@ -267,6 +274,26 @@ def sync_history(inventory, now, preset="gemini"):
     state["history"] = {n:rows for n,rows in state["history"].items()
                         if n in signatures and signatures[n] == state["signatures"].get(n)
                         and previous_owners.get(n, owners.get(n)) == owners.get(n)}
+    if "regions" in state:
+        state["regions"] = {n:entry for n, entry in state["regions"].items() if n in state["history"]}
+    if isinstance(inventory, subscription.Inventory):
+        # All independent selectors probe the same physical nodes. Only reuse
+        # exit geography; endpoint success and latency belong to each service.
+        regions = state.setdefault("regions", {})
+        for other, group in subscription.GROUPS.items():
+            if other == preset:
+                continue
+            cached = read_json(scoped_file("state", other))
+            if cached.get("context") != digest((inventory.profile_id, group, inventory.uplink)):
+                continue
+            for name in fresh_countries(cached, now):
+                previous = regions.get(name, {})
+                entry = cached["regions"][name]
+                if (name in signatures and signatures[name] == cached.get("signatures", {}).get(name)
+                        and owners.get(name) == cached.get("owners", {}).get(name)
+                        and entry["checked"] > previous.get("checked", 0)):
+                    regions[name] = dict(entry, attempted=max(entry["checked"], previous.get("attempted", 0),
+                                                              entry.get("attempted", 0)))
     if owners:
         state["owners"] = owners
     if signatures != state["signatures"] or (previous_owners and previous_owners != owners):
@@ -283,13 +310,23 @@ def relay_preference(nodes, owners, current):
                 owners[n] == owners[current]) for n, cfg in nodes.items()}
 
 
-def standby_for(stats, diversity, current):
+def fresh_countries(state, now):
+    return {n:entry["country"] for n, entry in state.get("regions", {}).items()
+            if entry.get("country") and 0 <= now - entry["checked"] <= 6 * 3600}
+
+
+def region_peers(countries, current):
+    country = countries.get(current)
+    return {n for n, code in countries.items() if code == country} if country else set()
+
+
+def standby_for(stats, diversity, current, same_region=()):
     options = [n for n, metric in stats.items() if n != current and metric.ready and n in diversity]
-    return min(options, key=lambda n: (diversity[n], stats[n].transport_level != "low",
+    return min(options, key=lambda n: (n not in same_region, diversity[n], stats[n].transport_level != "low",
                                        -stats[n].success_rate, stats[n].score, n), default=None)
 
 
-def shortlist(history, nodes, current, preset="gemini", owners=None):
+def shortlist(history, nodes, current, preset="gemini", owners=None, same_region=()):
     now = time.time()
     stats = ranking.assess(history, nodes, now)
     def provisional(name):
@@ -303,8 +340,8 @@ def shortlist(history, nodes, current, preset="gemini", owners=None):
     remaining = sorted((n for n in nodes if n != current), key=provisional)
     selected = [current] if current in nodes else []
     diversity = relay_preference(nodes, owners, current)
-    if (preset != "gemini" and not diversity) or len(remaining) <= SHORTLIST:
-        return selected + remaining[:SHORTLIST]
+    if (preset != "gemini" and not diversity and not same_region) or len(remaining) <= SHORTLIST:
+        return selected + sorted(remaining[:SHORTLIST], key=lambda n: n not in same_region)
 
     # Several subscription labels (and ports) can share a single relay host.
     relays = {n: str(cfg["server"]).lower().rstrip(".") for n, cfg in nodes.items()}
@@ -327,16 +364,20 @@ def shortlist(history, nodes, current, preset="gemini", owners=None):
     reviewed_sources = set()
     for slot in range(SHORTLIST):
         options = [n for n in remaining if n in promising] or remaining
+        if same_region:
+            # Keep one alternative warm in case an entire region fails together.
+            prefer_local = slot != SHORTLIST - 1
+            options = [n for n in options if (n in same_region) == prefer_local] or options
         if slot == 0 and diversity:
             # Also warm up an independent candidate that has only a full-scan
             # sample yet. Otherwise proven same-provider nodes can starve it.
             key = lambda n: (diversity[n], not stats[n].ready, stats[n].transport_level != "low")
             options = [min(options, key=key)]
         elif slot == 0 and reliable:
-            options = reliable
+            options = [n for n in options if n in reliable] or options
         # Reserve the final slot for the least recently reviewed working route;
         # a second label on a familiar relay can still have a different exit.
-        if slot == SHORTLIST - 1:
+        if slot == SHORTLIST - 1 or (same_region and slot == SHORTLIST - 2):
             name = min(options, key=lambda n: (last_review[n], relays[n] in seen_relays))
         elif diversity:
             name = min(options, key=lambda n: (relays[n] in seen_relays, owners[n] in reviewed_sources))
@@ -350,18 +391,26 @@ def shortlist(history, nodes, current, preset="gemini", owners=None):
     return selected
 
 
-def measure(inventory, state, names, rounds, phase, preset, generation, transport=False):
+def measure(inventory, state, names, rounds, phase, preset, generation, *, transport=False, full_scan=False, recent=None, background=False):
     if not names:
         return
     total = len(names)*rounds
     done = 0
     started = time.time()
+    if recent is None:
+        recent = {}
+    last_update = 0
     def report():
+        nonlocal last_update
         save_json("progress.json", {"phase":phase,"done":done,"total":total,"started":started,"preset":preset,
-                                    "current":inventory.current})
+                                    "current":inventory.current, "full_scan":full_scan, "line_count":len(inventory.nodes),
+                                    "recent":list(reversed(recent.values()))})
+        last_update = time.monotonic()
     report()
     def record(result):
         nonlocal done
+        if background and (STATE / "request-full").exists():
+            raise ManualScanQueued()
         if generation is not None and selection() != generation:
             raise TargetChanged()
         if result.get("preset","gemini") != preset:
@@ -377,13 +426,33 @@ def measure(inventory, state, names, rounds, phase, preset, generation, transpor
         history = state["history"].setdefault(result["node"], [])
         history.append(row)
         del history[:-20]
+        name = result["node"]
+        if "country" in result:
+            entry = state.setdefault("regions", {}).setdefault(name, {})
+            entry["attempted"] = row["ts"]
+            if result["country"]:
+                entry.update(country=result["country"], checked=row["ts"])
+        recent.pop(name, None)
+        recent[name] = summarize(state, [name])[0]
+        if len(recent) > 20:
+            del recent[next(iter(recent))]
         done += 1
-        if done == total or done % 3 == 0:
+        if done == 1 or done == total or time.monotonic() - last_update >= 0.5:
             report()
+    locate = set()
+    peers = region_peers(fresh_countries(state, started), inventory.current)
+    priority = dict.fromkeys(peers, 1)
+    priority[inventory.current] = 0
+    for name in names:
+        entry = state.get("regions", {}).get(name, {})
+        if (started - entry.get("checked", 0) >= 3600 and
+                started - entry.get("attempted", 0) >= 300):
+            locate.add(name)
     probe.measure({n:inventory.nodes[n] for n in names}, resolve=inventory.resolve,
                   socket_path=inventory.socket_path, interface=inventory.uplink,
                   workers=WORKERS, timeout=TIMEOUT, rounds=rounds, on_result=record,
-                  transport=transport,preset=preset)
+                  transport=transport,preset=preset,engine=getattr(inventory, "engine", "mihomo"),
+                  locate=locate, priority=priority)
     if done != total:
         raise RuntimeError("探测返回不完整，本轮不改选")
 
@@ -436,7 +505,7 @@ def summarize(state, names):
 
 def scan_target(preset, generation, force, observe, fault=False, quick=False, background=False, dial_fault=False):
     save_json("progress.json", {"phase":"读取代理线路","done":0,"total":0,
-                                "started":time.time(),"preset":preset})
+                                "started":time.time(),"preset":preset,"full_scan":bool(force)})
     now = time.time()
     refresh_warning = ""
     if not (fault or quick) and subscription.enabled():
@@ -451,14 +520,18 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
         generation = None
     names = list(inventory.nodes)
     full = not (fault or quick) and (force or now - state["last_full"] >= preferences()["full_seconds"])
+    recent = {}
+    background_probe = background or quick or fault
     if full:
-        measure(inventory,state,names,1,"全量检测",preset,generation)
+        measure(inventory,state,names,1,"全量检测",preset,generation,full_scan=True,recent=recent,background=background_probe)
         state["last_full"] = time.time()
         state["full_ok"] = sum(all(state["history"][n][-1][k] is not None for k in ENDPOINTS)
                                for n in names)
     owners = getattr(inventory, "owners", None)
-    candidates = shortlist(state["history"],inventory.nodes,inventory.current,preset, owners)
-    if dial_fault and isinstance(inventory, subscription.Inventory):
+    countries = fresh_countries(state, time.time())
+    peers = region_peers(countries, inventory.current)
+    candidates = shortlist(state["history"],inventory.nodes,inventory.current,preset, owners, peers)
+    if dial_fault and not (peers - {inventory.current}) and isinstance(inventory, subscription.Inventory):
         report = read_json(scoped_file("report",preset))
         standby = report.get("standby")
         if (report.get("context") == state["context"] and report.get("current") == inventory.current
@@ -468,7 +541,7 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     phase = "Antigravity 连接异常，复测当前与候选线路" if fault else "复核当前与候选线路"
     if dial_fault:
         phase = "代理连接失败，复核主备线路"
-    measure(inventory,state,candidates,2,phase,preset,generation,transport=True)
+    measure(inventory,state,candidates,2,phase,preset,generation,transport=True,full_scan=full,recent=recent,background=background_probe)
     now = time.time()
     table = summarize(state,names)
 
@@ -485,9 +558,11 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
         if active != inventory.current:
             record_external(active)
         diversity = relay_preference(inventory.nodes, owners, active)
+        countries = fresh_countries(state, now)
+        peers = region_peers(countries, active)
         decision = ranking.decide(state["history"],candidates,active,now, diversity=diversity,
                                   last_switch=state["last_switch"],manual_until=state["manual_until"],
-                                  stable_primary=bool(owners and len(set(owners.values())) > 1))
+                                  same_region=peers, failover_only=True)
         reason = decision.reason
         if paused() or observe:
             reason = "本轮仅检测，保留当前线路。"
@@ -500,8 +575,11 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
                 if active != inventory.current:
                     record_external(active)
             else:
+                origin = countries.get(active, "未知")
+                dest = countries.get(decision.target, "未知")
+                reason += f" · 出口地区 {origin} → {dest}"
                 state.update(last_seen=decision.target,last_switch=now,
-                             last_change={"ts":now,"old":inventory.current,"new":decision.target,"by":"自动优选","reason":decision.reason})
+                             last_change={"ts":now,"old":inventory.current,"new":decision.target,"by":"自动优选","reason":reason})
         if (owners and not paused() and not observe and not state["last_switch"]
                 and decision.stats.get(active) and decision.stats[active].ready):
             # The initial full assessment can keep the initial choice. Pin a
@@ -529,23 +607,33 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
                      if all(row[key] is not None for row in samples for key in ENDPOINTS) else None)
             view["trend"].append({"ts":now, "seconds":value, "node":inventory.current})
         state["trend"] = view["trend"]
+        view["stable_primary"] = True
         if owners:
             paths = relay_preference(inventory.nodes, owners, primary)
-            view["stable_primary"] = len(set(owners.values())) > 1
         else:
             relay = str(inventory.nodes.get(primary, {}).get("server", "")).casefold().rstrip(".")
             paths = {name: (str(cfg.get("server", "")).casefold().rstrip(".") == relay, True)
                      for name, cfg in inventory.nodes.items()}
-        view["standby"] = standby_for(decision.stats, paths, primary) if primary in inventory.nodes else None
+        peers = region_peers(countries, primary)
+        view["standby"] = standby_for(decision.stats, paths, primary, peers) if primary in inventory.nodes else None
         for row in table:
             row["signature"] = state["signatures"][row["name"]]
+            row["country"] = countries.get(row["name"])
             if owners:
                 row["source"] = inventory.source_labels[owners[row["name"]]]
+        if peers:
+            table.sort(key=lambda row: (not row["ready"], row["name"] not in peers, table_order(row)))
         save_json(scoped_file("state",preset),state)
         save_json(scoped_file("report",preset),view)
         if read_json("error.json").get("preset","gemini") == preset:
             (STATE / "error.json").unlink(missing_ok=True)
     print(f"{change_time(now)}  {PRESETS[preset].title}  {view['current']}  {reason}",flush=True)
+    if ((quick or background or fault) and not observe and isinstance(inventory, subscription.Inventory)
+            and primary == inventory.current and not decision.target and candidates):
+        failed = all(len(state["history"][n]) >= 2 and all(
+            any(row[k] is None for k in ENDPOINTS) for row in state["history"][n][-2:]) for n in candidates)
+        if automatic_recovery(preset, candidates, routine=not (failed or fault)):
+            return
     if preset == "claude" and not quick and not background:
         extra_checks(generation,names=names if full else candidates,refresh=force)
 
@@ -662,9 +750,14 @@ def run_scan(force=False, observe=False, preset=None, wait=False, scheduled=Fals
                 scan_target(target,generation,False,observe,background=True)
             else:
                 scan_target(target,generation,manual,observe)
+        except ManualScanQueued:
+            print("后台检测已让位给手动全检。",flush=True)
         except TargetChanged:
             print("已切换检测目标，上一轮检测已结束。",flush=True)
         except (control.ControlError,RuntimeError,OSError,ValueError) as err:
+            if (isinstance(err, control.ControlError) and (scheduled or fault) and not observe
+                    and automatic_recovery(target, (), controller_down=True)):
+                return True
             message = str(err) if isinstance(err,(control.ControlError,RuntimeError)) else type(err).__name__
             save_json("error.json",{"ts":time.time(),"preset":target,"message":message[:220]})
             raise
@@ -720,14 +813,317 @@ def watch_faults():
         time.sleep(2)
 
 
-def change_source(action, url=None, label=None):
+def comparison_address(node, iface):
+    try:
+        return probe._address(node["server"], lambda h: subscription.resolve_relay(h, iface))
+    except (OSError, ValueError):
+        return None
+
+
+def test_engine(engine, node, iface, address, preset):
+    try:
+        if engine == "sing-box":
+            subscription.singbox.outbound(node, iface)
+        if address is None:
+            return [], "节点域名解析失败（relay-dns）"
+        rows = probe.measure({node["name"]:node}, resolve=lambda _:address, interface=iface,
+                             rounds=2, preset=preset, engine=engine)
+        return rows, ""
+    except subscription.singbox.Unsupported as err:
+        return [], "节点不兼容：" + str(err)
+    except (RuntimeError, OSError, ValueError):
+        return [], "探测内核未就绪"
+
+
+def both_rounds_ok(rows):
+    return len(rows) == 2 and all(row[key]["ok"] for row in rows for key in ENDPOINTS)
+
+
+def live_service_ok(preset):
+    # Exercise the same mixed port and domain rules the application actually uses.
+    return all(probe._request("curl", subscription.proxy_port(), None, endpoint, TIMEOUT)["ok"]
+               for endpoint in PRESETS[preset].endpoints)
+
+
+def connection_activity():
+    try:
+        rows = subscription.api_get("/connections").get("connections") or []
+    except control.ControlError:
+        return {}
+    return {row["id"]:(row.get("upload",0), row.get("download",0)) for row in rows if row.get("id")}
+
+
+def reset_core_reports():
+    save_json("core-compare.json", {})
+    for key in PRESETS:
+        (STATE / scoped_file("report",key)).unlink(missing_ok=True)
+    (STATE / environment_file()).unlink(missing_ok=True)
+    save_json("request-full", {"selection":list(selection())})
+
+
+def auto_core_enabled():
+    return subscription.enabled() and scheduled_enabled() and not paused() and preferences()["auto_core"]
+
+
+def recovery_peers(doc, preset, current, now):
+    state = read_json(scoped_file("state", preset))
+    countries = fresh_countries(state, now)
+    # A provider can update a route while keeping its display name.
+    valid = {node["name"]:countries[node["name"]] for node in doc["nodes"]
+             if node["name"] in countries and state.get("signatures", {}).get(node["name"]) == digest(node)}
+    return region_peers(valid, current)
+
+
+def automatic_recovery(preset, candidates, controller_down=False, routine=False):
+    """Called only by a background scan that owns the scan lock."""
+    if not auto_core_enabled():
+        return False
+    doc = subscription.load()
+    old = subscription.engine_state()["name"]
+    other = "sing-box" if old == "mihomo" else "mihomo"
+    previous = read_json("core-recovery.json")
+    now = time.time()
+    event = dict(previous) if previous.get("subscription") == doc["id"] else {"subscription":doc["id"]}
+    checks = event.setdefault("checks", {})
+    failed_at = event.setdefault("failed_checks", {})
+    if (now < event.get("retry_after",0) or now - failed_at.get(preset,0) < 90
+            or (routine and now - checks.get(preset,0) < 300)):
+        return False
+    reports = {key:read_report(key) for key in PRESETS}
+    if any(r.get("manual_until",0) > now for r in reports.values()):
+        return False
+    try:
+        choices = subscription.group_choices()
+    except control.ControlError:
+        if not controller_down:
+            return False
+        choices = {g:reports[k].get("current") for k,g in subscription.GROUPS.items()}
+    else:
+        if controller_down:
+            return False
+    group = subscription.GROUPS[preset]
+    eligible, skipped = subscription.eligible_nodes(doc, other)
+    primary = choices.get(group)
+    ordered = dict.fromkeys([primary, reports[preset].get("standby"), *candidates, *eligible])
+    compatible = [name for name in ordered if name in eligible]
+    if not compatible:
+        return False
+    checks[preset] = now
+    save_json("core-recovery.json", event)
+    before = connection_activity()
+    if live_service_ok(preset):
+        return False
+    failed_at[preset] = now
+    # Keep the preferred route in each review and rotate through the remaining
+    # compatible nodes on retries so a dead first provider cannot starve others.
+    shortlist = [primary] if primary in eligible else []
+    others = [name for name in compatible if name != primary]
+    peers = recovery_peers(doc, preset, primary, now)
+    cursors = event.setdefault("cursor", {})
+    local = [n for n in others if n in peers]
+    fallback = [n for n in others if n not in peers]
+    local_limit = 2 if fallback else 3
+    for key, pool, limit in ((preset + "-local", local, local_limit), (preset, fallback, 3)):
+        if not pool:
+            continue
+        offset = cursors.get(key, 0) % len(pool)
+        batch = (pool[offset:] + pool[:offset])[:limit - len(shortlist)]
+        shortlist.extend(batch)
+        cursors[key] = offset + len(batch)
+    save_json("core-recovery.json", event)
+    iface = control._uplink({})
+    for name in shortlist:
+        node = eligible[name]
+        address = comparison_address(node, iface)
+        rows, _ = test_engine(other, node, iface, address, preset)
+        if both_rounds_ok(rows):
+            break
+    else:
+        return False
+    # Preserve compatible selectors. An incompatible selector can move only to
+    # a node verified independently against that service's own endpoints.
+    replacements = {}
+    for key, selector in subscription.GROUPS.items():
+        if key != preset and choices.get(selector) in skipped:
+            peers = recovery_peers(doc, key, choices[selector], now)
+            ranked = [name, reports[key].get("standby"), *(r["name"] for r in reports[key].get("table", [])), *eligible]
+            local = dict.fromkeys(n for n in ranked if n in peers and n in eligible)
+            options = list(local)[:2]
+            if name not in options:
+                options.append(name)
+            for option in options:
+                config = eligible[option]
+                relay = address if option == name else comparison_address(config, iface)
+                rows, _ = test_engine(other, config, iface, relay, key)
+                if both_rounds_ok(rows):
+                    replacements[selector] = option
+                    break
+            else:
+                return False
+    if live_service_ok(preset):
+        return False
+    with settings_lock():
+        if not auto_core_enabled() or subscription.engine_state()["name"] != old:
+            return False
+        try:
+            current = subscription.group_choices()
+        except control.ControlError:
+            if not controller_down:
+                return False
+        else:
+            if current != choices or controller_down:
+                return False
+        after = connection_activity()
+        if any(before.get(key) != counters for key,counters in after.items()):
+            return False
+        # Persist a cooldown even if a restart or its verification fails.
+        event["retry_after"] = time.time() + 300
+        save_json("core-recovery.json", event)
+        try:
+            subscription.change_engine(doc, other, choices, (group,name), replacements=replacements,
+                                       verify=lambda: live_service_ok(preset) and all(
+                                           live_service_ok(k) for k,g in subscription.GROUPS.items() if g in replacements))
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as err:
+            event.update(last=time.time(), reason=str(err) if isinstance(err,RuntimeError) else "内核接管失败")
+            save_json("core-recovery.json", event)
+            raise
+        event.update(last=time.time(), reason=f"{PRESETS[preset].title} 实际代理连续失败，已从 {old} 自动切换至 {other} · {name}")
+        save_json("core-recovery.json", event)
+        reset_core_reports()
+    try:
+        start_worker()
+    except (OSError, subprocess.SubprocessError):
+        print("已完成内核接管，等待后台任务更新排名。", file=sys.stderr, flush=True)
+    return True
+
+
+def desktop_operation(action, preset=None):
+    import system_proxy
+    if action == "guard":
+        # systemd starts this after the service stops, including normal core handovers.
+        if not system_proxy.backup():
+            return ""
+        time.sleep(10)
+        with scan_lock(wait=True):
+            if not system_proxy.backup():
+                return ""
+            try:
+                subscription.desktop_ready()
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                return system_proxy.restore()
+            system_proxy.sync_port()
+        return ""
+    if action == "status":
+        return {"on":"已接管 GNOME 系统代理", "off":"尚未接管 GNOME 系统代理",
+                "external":"系统代理已被其他程序修改"}[system_proxy.status()]
     with scan_lock(wait=True):
+        if action == "on":
+            return system_proxy.enable()
+        if action == "off":
+            return system_proxy.restore()
+        if action == "follow":
+            subscription.set_general_follow(preset)
+            return f"非大陆流量已跟随 {PRESETS[preset].title} 的当前线路。"
+        raise ValueError("未知系统代理操作")
+
+
+def core_operation(action, preset, target=None):
+    """Compare identical nodes/endpoints, then allow an explicit, freshly verified handover."""
+    with scan_lock(wait=True):
+        doc = subscription.load()
+        if not doc:
+            raise control.ControlError("请先在独立模式添加订阅。")
+        active = subscription.engine_state()["name"]
+        other = "sing-box" if active == "mihomo" else "mihomo"
+        try:
+            choices = subscription.group_choices()
+        except control.ControlError:
+            # A stalled controller must not prevent isolated tests or recovery.
+            choices = {group:read_report(key).get("current") for key,group in subscription.GROUPS.items()}
+        group = subscription.GROUPS[preset]
+        nodes = {n["name"]:n for n in doc["nodes"]}
+        _, skipped = subscription.eligible_nodes(doc, other)
+        node = target or choices.get(group) or next(iter(nodes))
+        if node not in nodes:
+            raise control.ControlError("所选节点已从订阅移除。")
+        identity = dict(active=active, other=other, preset=preset, node=node,
+                        subscription=doc["id"], signature=digest(doc["nodes"]), choices=choices)
+        if action == "compare":
+            save_json("core-compare.json", {})
+            iface = control._uplink({})
+            lines = [f"{PRESETS[preset].title} · {node}"]
+            passed = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                address = comparison_address(nodes[node], iface)
+                futures = {e:pool.submit(test_engine, e, nodes[node], iface, address, preset) for e in (active, other)}
+                for engine, future in futures.items():
+                    rows, error = future.result()
+                    passed[engine] = both_rounds_ok(rows)
+                    detail = []
+                    for slot, label in zip(ENDPOINTS, PRESETS[preset].labels):
+                        metrics = [r[slot] for r in rows]
+                        if metrics:
+                            detail.append(label + " " + " / ".join(
+                                f"{m['seconds']:.2f}s" if m["ok"] else m["error"] for m in metrics))
+                    lines.append(engine + " · " + (error or "，".join(detail)))
+            if skipped:
+                affected = [PRESETS[key].title for key,g in subscription.GROUPS.items() if choices.get(g) in skipped]
+                if affected:
+                    lines.append("这些服务的当前节点不兼容，接管时将改选可用节点：" + "、".join(affected))
+                lines.append(f"{other} 将跳过 {len(skipped)} 条不兼容线路：" + "、".join(skipped))
+            save_json("core-compare.json", dict(identity, checked=time.time(), passed=passed[other]))
+            return "\n".join(lines)
+        if action not in ("use", "restore"):
+            raise ValueError("未知内核操作")
+        if action == "restore" and active != "sing-box":
+            raise control.ControlError("当前已使用 Mihomo。")
+        if action == "use":
+            record = read_json("core-compare.json")
+            if (not record.get("passed") or not 0 <= time.time()-record.get("checked",0) <= 600
+                    or any(record.get(k) != v for k,v in identity.items())):
+                raise control.ControlError("请先对当前目标和节点复测，备用内核须连续两轮通过。")
+        subscription.change_engine(doc, other, choices, (group, node) if action == "use" else None)
+        with settings_lock():
+            reset_core_reports()
+            save_json("core-recovery.json", {"subscription":doc["id"], "retry_after":time.time()+preferences()["manual_seconds"],
+                                             "last":time.time(),"reason":f"已手动切换至 {other}。"})
+        message = f"已切换至 {other} · 127.0.0.1:{subscription.proxy_port()}"
+        try:
+            start_worker()
+        except (OSError, subprocess.SubprocessError):
+            message += "。后台复测未启动，可在服务页面手动检测。"
+        return message
+
+
+def change_source(action, url=None, label=None):
+    if action == "refresh":
+        snapshot = subscription.load()
+        prepared = subscription.prepare_refresh(snapshot, label)
+        with subscription.source_lock():
+            latest = subscription.load()
+            if latest != snapshot:
+                snapshot = latest
+                prepared = subscription.prepare_refresh(snapshot, label)
+            if prepared[0]["nodes"] == snapshot["nodes"]:
+                _, warning = subscription.commit_refresh(snapshot, prepared)
+                return warning or "订阅已更新，线路无变化。"
+    with scan_lock(wait=True), subscription.source_lock():
         previous = subscription.load()
         warning = ""
         if action == "remove":
             doc = subscription.remove_source(label)
         elif action == "refresh":
-            doc, warning = subscription.refresh_sources(label)
+            # An import, removal or another refresh may have won the race.
+            if previous != snapshot:
+                prepared = subscription.prepare_refresh(previous, label)
+            doc, warning = subscription.commit_refresh(previous, prepared)
+            if doc["nodes"] == previous["nodes"]:
+                return warning or "订阅已更新，线路无变化。"
+        elif action == "import-file":
+            doc = subscription.activate_file(url, label)
+        elif action == "import-qr":
+            import qr_import
+            doc = subscription.activate(qr_import.image_url(url), label)
         elif action == "import-clash-list":
             doc, warning = subscription.import_clash_sources(url or [])
         elif action in ("import","import-clash"):
@@ -737,7 +1133,7 @@ def change_source(action, url=None, label=None):
             raise ValueError("未知订阅操作")
         if doc:
             message = (f"{len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路"
-                       f" · 跳过 {doc['skipped']} 项。本地代理 127.0.0.1:{subscription.PORT}")
+                       f" · 跳过 {doc['skipped']} 项。本地代理 127.0.0.1:{subscription.proxy_port()}")
             if warning:
                 message += " · " + warning
         else:
@@ -788,7 +1184,7 @@ def select_node(target, generation, context, signature):
 
 
 def start_worker():
-    subprocess.run(["systemctl","--user","start","--no-block","gemini-route.service"],check=True)
+    subprocess.run(["systemctl","--user","start","--no-block","gemini-route.service"],check=True,timeout=10)
 
 
 def request_full(preset=None):
@@ -796,8 +1192,17 @@ def request_full(preset=None):
         active = selection()
         if preset is not None and preset != active[0]:
             raise RuntimeError("检测目标已变化，请重新开始检测。")
-        save_json("request-full", {"selection":list(active)})
-    start_worker()
+        request = {"selection":list(active), "id":uuid.uuid4().hex}
+        save_json("request-full", request)
+    try:
+        start_worker()
+    except (OSError, subprocess.SubprocessError):
+        # The path unit can already have picked up the request. Remove only
+        # our own unconsumed marker so a failed submission can be retried.
+        with settings_lock():
+            if queued_request("request-full") == request:
+                (STATE / "request-full").unlink()
+                raise
 
 
 def status(all_rows=False,preset=None):
@@ -814,7 +1219,7 @@ def status(all_rows=False,preset=None):
     if subscription.enabled():
         if r.get("standby") and time.time() - r.get("checked", 0) <= ranking.PAIR_GAP_SECONDS:
             print("最近复核的备线 ", r["standby"])
-        print(f"线路来源  导入的订阅    本地代理  127.0.0.1:{subscription.PORT}")
+        print(f"线路来源  导入的订阅    本地代理  127.0.0.1:{subscription.proxy_port()}")
     if not r.get("checked"):
         print("此目标尚无检测记录。")
         return
@@ -846,9 +1251,17 @@ def main():
     preset_arg = dict(type=preset_id, choices=PRESETS, metavar="{gemini,claude,gpt}")
     sub=parser.add_subparsers(dest="command")
     p=sub.add_parser("subscription",help="管理独立代理的线路订阅")
-    p.add_argument("action", choices=("import","import-clash","refresh","remove","status"), default="status", nargs="?")
+    p.add_argument("action", choices=("import","import-file","import-qr","import-clash","refresh","remove","status"), default="status", nargs="?")
+    p.add_argument("--file", help="本地 YAML 文件或二维码图片")
     p.add_argument("--name", help="添加时填写备注，更新或移除时指定订阅名称")
     p.add_argument("--all", action="store_true", help="import-clash 时导入本机所有远程订阅")
+    p=sub.add_parser("desktop",help="GNOME 系统代理与非大陆流量分流")
+    p.add_argument("action",choices=("status","on","off","follow","guard"))
+    p.add_argument("--preset",**preset_arg)
+    p=sub.add_parser("core",help="独立代理双内核复测与切换")
+    p.add_argument("action", choices=("status","compare","use","restore"))
+    p.add_argument("--preset",**preset_arg)
+    p.add_argument("--node",help="指定订阅内的节点")
     sub.add_parser("gui",help="打开桌面窗口")
     sub.add_parser("watch-faults",help="在启用定时检测时监听 Antigravity 连接故障")
     p=sub.add_parser("status",help="查看实测排名")
@@ -867,21 +1280,42 @@ def main():
                       ("tick","执行一次已启用的定时检测"),("worker","处理手动检测请求")):
         sub.add_parser(cmd,help=help_)
     args=parser.parse_args()
+    if args.command == "desktop":
+        if bool(args.preset) != (args.action == "follow"):
+            parser.error("desktop follow 需要用 --preset 指定 AI 线路")
+        try:
+            print(desktop_operation(args.action,args.preset))
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as err:
+            print(str(err) if isinstance(err,RuntimeError) else "桌面代理操作失败。",file=sys.stderr)
+            return 1
+        return
+    if args.command == "core":
+        if args.action == "status":
+            print(subscription.engine_state()["name"] if subscription.enabled() else "尚未启用独立代理")
+            return
+        try:
+            print(core_operation(args.action, args.preset or get_preset(), args.node))
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as err:
+            print(str(err) if isinstance(err, RuntimeError) else "内核操作失败。",file=sys.stderr)
+            return 1
+        return
     if args.command == "subscription":
+        if bool(args.file) != (args.action in ("import-file","import-qr")):
+            parser.error("import-file 和 import-qr 需要使用 --file 指定文件")
         if args.all and (args.action != "import-clash" or args.name):
             parser.error("订阅的 --all 仅用于 import-clash，不能与 --name 同用")
         if args.action == "status":
             doc = subscription.load()
             if doc:
-                print(f"{len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路 · 127.0.0.1:{subscription.PORT}")
+                print(f"{len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路 · 127.0.0.1:{subscription.proxy_port()}")
                 for src in doc["sources"]:
-                    warning = " · 更新失败，沿用缓存" if src.get("attempt") else ""
-                    print(f"{src['label']}　{len(src['nodes'])} 条　更新于 {change_time(src['updated'])}{warning}")
+                    warning = subscription.refresh_warning(src)
+                    print(f"{src['label']}　{len(src['nodes'])} 条　更新于 {change_time(src['updated'])}" + (" · " + warning if warning else ""))
             else:
                 print(control.source_prompt())
             return
         try:
-            url = None
+            url = args.file
             if args.action == "import":
                 import getpass
                 url = getpass.getpass("订阅链接：") if sys.stdin.isatty() else sys.stdin.readline().strip()

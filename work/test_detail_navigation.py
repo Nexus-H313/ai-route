@@ -147,7 +147,9 @@ class DetailNavigation(unittest.TestCase):
         self.wake.assert_called_once_with()
         self.assertFalse(ui.detail_button.get_visible())
         self.assertFalse((route_tool.STATE/"request-claude-check").exists())
-        ui.check.clicked()
+        with patch.object(route_tool.control, "verge_configured", return_value=True):
+            ui.check.clicked()
+            drain()
         self.assertEqual(self.wake.call_count,2)
         self.assertEqual(route_tool.queued_request("request-full")["selection"],list(route_tool.selection()))
         self.assertEqual(route_tool.get_preset(),"openai")

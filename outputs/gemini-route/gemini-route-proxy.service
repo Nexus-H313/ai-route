@@ -1,8 +1,11 @@
 [Unit]
 Description=AI route subscription proxy
+Wants=gemini-route-connections.service
 
 [Service]
 ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/subscription.py"
+ExecStartPost=/usr/bin/python3 "%h/.local/share/gemini-route/subscription.py" confirm-port ${MAINPID}
+ExecStopPost=-/usr/bin/systemctl --user start --no-block gemini-route-desktop-guard.service
 Restart=on-failure
 RestartSec=4
 UMask=0077

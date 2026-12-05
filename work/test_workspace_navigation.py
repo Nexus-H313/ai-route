@@ -50,7 +50,7 @@ class WorkspaceNavigation(unittest.TestCase):
         w=self.w
         for width in (1100,690):
             w.resize(width,655);drain()
-            for name in ("home","sources","proxy","settings"):
+            for name in ("home","sources","stats","proxy","connections","settings"):
                 w.nav_buttons[name].clicked()
                 self.assertEqual(w.stack.get_visible_child_name(),name)
                 self.assertFalse(w.check.get_visible())
@@ -61,6 +61,51 @@ class WorkspaceNavigation(unittest.TestCase):
             self.assertTrue(w.scheduled.get_mapped() and w.auto_select.get_mapped())
         self.start.assert_not_called()
         self.apply.assert_not_called()
+
+    def test_subscription_stats_filters_and_separate_leaders(self):
+        import subscription_stats as stats
+        sample = [dict(id="a", label="A", connections=1, bytes=10, rounds=30, days=2,
+                       nodes=4, rate=.9, eligible=True),
+                  dict(id="b", label="B", connections=4, bytes=12, rounds=30, days=2,
+                       nodes=5, rate=.7, eligible=True)]
+        with patch.object(subscription,"enabled",return_value=True), patch.object(
+                stats,"report",return_value=(sample, int(time.time()))) as load:
+            self.w.navigate("stats")
+            drain()
+            view = self.w.stats_view
+            self.assertEqual(view.stable.get_text(), "A")
+            self.assertEqual(view.used.get_text(), "B")
+            view.order.set_active_id("connections")
+            self.assertEqual(view.store[0][0], "B")
+            view.days.set_active_id("30")
+            view.service.set_active_id("openai")
+            drain()
+            self.assertEqual(load.call_args.args[:2], (30, "openai"))
+        self.start.assert_not_called()
+
+    def test_recent_connections_use_local_history_and_filter_by_application(self):
+        import connection_history as h
+        now = int(time.time())
+        data = [dict(id=str(n), start="", started=now-3, last=now-n, app=app, basis=basis,
+                     host="service.example", group="Gemini", route="订阅 A · 日本", active=True)
+                for n, (app, basis) in enumerate((("Antigravity", "inferred"), ("Chrome", "process")))]
+        routes.save_json(h.FILE, dict(checked=now, online=True, rows=data))
+        with patch.object(subscription, "api_get", side_effect=AssertionError("UI controller access")):
+            self.w.navigate("connections")
+            page = self.w.connections_view
+            self.assertEqual(len(page.filtered), 2)
+            page.search.set_text("antigravity")
+            self.assertEqual([r[1] for r in page.filtered], ["Antigravity（推断）"])
+            self.assertEqual(page.filtered[0][4], "订阅 A · 日本")
+            page.tree.get_selection().select_path(0)
+            data[0]["active"] = False
+            routes.save_json(h.FILE, dict(checked=now-60, online=True, rows=data))
+            page.refresh()
+            self.assertEqual(page.filtered[0][5], "已结束")
+            self.assertIsNotNone(page.tree.get_selection().get_selected()[1])
+            page.search.set_text("Chrome")
+            self.assertEqual(page.filtered[0][5], "上次可见")
+        self.start.assert_not_called()
 
     def test_home_reads_separate_cached_services_without_scanning(self):
         now = time.time()
@@ -82,6 +127,59 @@ class WorkspaceNavigation(unittest.TestCase):
         self.assertEqual(self.w.target.get_active_id(),"openai")
         self.start.assert_not_called()
 
+    def test_scan_button_acknowledges_click_and_displays_first_result(self):
+        import threading
+        w = self.w
+        release = threading.Event()
+        w.navigate("overview")
+        with patch.object(routes.control, "verge_configured", return_value=True), patch.object(
+                routes, "request_full", side_effect=lambda _: release.wait(3)) as request:
+            try:
+                w.check.clicked()
+                self.assertEqual(w.check.get_label(), "正在提交…")
+                self.assertFalse(w.check.get_sensitive())
+                w.check.clicked()
+                w.navigate("home")
+                w.navigate("overview")
+            finally:
+                release.set()
+                drain()
+            request.assert_called_once_with("gemini")
+        job = {"preset":"gemini", "phase":"全量检测", "full_scan":True, "line_count":107, "started":1,
+               "done":1, "total":107, "recent":[{"name":"测试线路", "samples":1, "rate":1, "ready":False}]}
+        with patch.object(routes, "progress", return_value=job):
+            w.refresh()
+            self.assertEqual(w.check.get_label(),"全检进行中")
+            self.assertEqual(w.mode.get_text(),"检测中")
+            self.assertEqual(w.count.get_text(),"共 107 条线路")
+            self.assertEqual(w.list[0][0],"测试线路")
+            self.assertFalse(w.pick.get_visible())
+            job.update(full_scan=False, phase="复核当前与候选线路")
+            w.refresh()
+            self.assertTrue(w.check.get_sensitive())
+            with patch.object(routes, "request_pending", return_value=True):
+                w.refresh()
+                self.assertFalse(w.check.get_sensitive())
+                self.assertEqual(w.check.get_label(),"全检已排队")
+        w.refresh()
+        self.assertEqual(w.check.get_label(),"开始检测")
+        self.assertEqual(len(w.list), 0)
+
+    def test_service_navigation_remains_interactive_while_worker_owns_settings(self):
+        w = self.w
+        with routes.settings_lock():
+            for target in ("openai", "claude"):
+                w.open_service(target)
+                self.assertEqual(w.target.get_active_id(), target)
+                self.assertEqual(w.report_key[0], target)
+                self.assertFalse(w.check.is_sensitive())
+            w.navigate("sources")
+            self.assertEqual(w.stack.get_visible_child_name(), "sources")
+            self.assertEqual(routes.get_preset(), "gemini")
+        w.refresh()
+        self.assertEqual(routes.get_preset(), "claude")
+        self.assertTrue(w.check.is_sensitive())
+
     def test_settings_sync_and_persistence_without_triggering_full_scan(self):
         w=self.w
         w.nav_buttons["settings"].clicked()
@@ -99,7 +197,7 @@ class WorkspaceNavigation(unittest.TestCase):
         panel.controls["manual_seconds"].set_active_id("900")
         panel.controls["full_seconds"].set_active_id("7200")
         panel.themes["dark"].clicked()
-        self.assertEqual(routes.preferences(), {"theme":"dark","fault_checks":False,"review_seconds":120,
+        self.assertEqual(routes.preferences(), {"theme":"dark","auto_core":True,"fault_checks":False,"review_seconds":120,
                                                "manual_seconds":900,"full_seconds":7200})
         panel.themes["system"].clicked()
         w.navigate("overview"); w.auto_select.set_active(True)
@@ -159,10 +257,95 @@ class WorkspaceNavigation(unittest.TestCase):
         self.assertEqual(view.link.get_text(),"")
         self.start.assert_not_called()
 
+    def test_source_rows_show_quota_expiry_and_missing_data_separately(self):
+        w, view = self.w, self.w.management
+        w.open_subscription()
+        unit = 1024**3
+        view.set_sources([("套餐","10 条线路",{"upload":unit, "download":unit, "total":4*unit, "expire":0}),
+                          ("本地","4 条线路",{})])
+        rows = view.rows.get_children()
+        first = rows[0].get_children()[0].get_children()
+        second = rows[2].get_children()[0].get_children()
+        self.assertEqual(first[1].get_text(),"已用 2 GiB · 总额 4 GiB · 剩余 2 GiB")
+        self.assertAlmostEqual(first[2].get_fraction(),0.5)
+        self.assertIn("长期有效", first[-1].get_text())
+        self.assertIn("流量额度未提供", second[1].get_text())
+        self.assertIn("有效期未提供", second[-1].get_text())
+
+    def test_refresh_keeps_draft_navigation_and_other_subscription_available(self):
+        import threading
+        w, view = self.w, self.w.management
+        w.open_subscription()
+        view.set_sources([("工作","28 条线路",{}), ("备用","5 条线路",{})])
+        release = threading.Event()
+        self.apply.side_effect = lambda *_: release.wait(5) and "订阅已更新"
+        try:
+            refresh, remove = view.row_actions["工作"]
+            refresh.clicked()
+            self.assertFalse(refresh.is_sensitive())
+            self.assertFalse(remove.is_sensitive())
+            self.assertTrue(view.row_actions["备用"][0].is_sensitive())
+            for widget in (view.name, view.link, view.methods, view.file_button):
+                self.assertTrue(widget.is_sensitive())
+            view.name.set_text("稍后添加")
+            view.link.set_text("https://example.invalid/new")
+            self.assertTrue(view.add.is_sensitive())
+            for page in ("settings","overview","home","sources"):
+                w.navigate(page)
+                self.assertEqual(w.stack.get_visible_child_name(), page)
+            w.change_source("refresh", None, "工作")
+            self.apply.assert_called_once()
+        finally:
+            release.set()
+            drain()
+        self.assertTrue(refresh.is_sensitive())
+        self.assertEqual(view.name.get_text(), "稍后添加")
+        self.assertIn("更新", view.feedback.get_text())
+
+    def test_file_qr_and_camera_entries(self):
+        view = self.w.management
+        self.w.open_subscription()
+        view.name.set_text("测试来源")
+        with patch.object(Gtk,"FileChooserDialog") as chooser:
+            dialog = chooser.return_value
+            dialog.run.return_value = Gtk.ResponseType.OK
+            for tab,button,action,path in (("file",view.file_button,"import-file","/tmp/config.yml"),
+                                           ("qr",view.image_button,"import-qr","/tmp/code.png")):
+                view.methods.set_visible_child_name(tab)
+                view.name.set_text("测试来源")
+                dialog.get_filename.return_value = path
+                button.clicked()
+                drain()
+                self.apply.assert_called_with(action,path,"测试来源")
+            dialog.run.return_value = Gtk.ResponseType.CANCEL
+            view.image_button.clicked()
+            self.assertEqual(self.apply.call_count,2)
+        with patch("qr_import.scan_camera", return_value="https://example.invalid/q"):
+            view.camera_button.clicked()
+            drain()
+            self.apply.assert_called_with("import","https://example.invalid/q",None)
+
+    def test_core_controls_use_chosen_service_and_node(self):
+        nodes = [dict(name="A",type="http",server="192.0.2.1",port=8000)]
+        sources = [dict(id="1",url="https://example.invalid",label="测试",updated=time.time(),prefix=False,nodes=nodes)]
+        subscription.save(subscription.pool("1", sources))
+        self.w.navigate("proxy")
+        view = self.w.management
+        self.assertTrue(view.core_compare.get_sensitive())
+        self.assertFalse(view.core_use.get_sensitive())
+        self.assertFalse(view.core_restore.get_sensitive())
+        view.core_preset.set_active_id("openai")
+        view.core_node.set_active_id("A")
+        with patch.object(routes,"core_operation",return_value="两个内核完成复测") as run:
+            view.core_compare.clicked()
+            drain()
+            run.assert_called_once_with("compare","openai","A")
+        self.assertEqual(view.core_result.get_text(),"两个内核完成复测")
+
     def test_copy_launch_disabled_without_running_proxy(self):
         self.w.nav_buttons["proxy"].clicked()
         self.assertFalse(self.w.management.launch.get_sensitive())
-        self.assertEqual(self.w.management.address.get_text(),"127.0.0.1:17893")
+        self.assertEqual(self.w.management.address.get_text(),"127.0.0.1:8899")
 
 
 if __name__ == "__main__":

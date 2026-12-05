@@ -124,7 +124,8 @@ def collect(inventory, names, previous, *, publish, stage, guard, refresh=False,
     if needed:
         nodes = {n:inventory.nodes[n] for n in needed}
         try:
-            probe.inspect_routes(nodes,resolve=inventory.resolve,interface=inventory.uplink,check=check,record=record)
+            probe.inspect_routes(nodes,resolve=inventory.resolve,interface=inventory.uplink,check=check,record=record,
+                                 **({"engine":"sing-box"} if getattr(inventory,"engine",None) == "sing-box" else {}))
         except (RuntimeError,OSError,ValueError) as exc:
             guard()
             for n in needed:

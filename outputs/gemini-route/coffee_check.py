@@ -125,6 +125,13 @@ def _parse_trace(body, host):
     return addr, country
 
 
+def exit_country(port, token):
+    host = "1.1.1.1"
+    body, _, _ = _get(port, token, f"https://{host}/cdn-cgi/trace", time.monotonic() + 3)
+    trace = _parse_trace(body, host)
+    return trace[1] if trace else None
+
+
 def _site_status(port, token, deadline):
     global _status_cache
     if not _status_lock.acquire(timeout=max(0, deadline - time.monotonic())):

@@ -76,6 +76,7 @@ button.route-secondary:hover { background: @route_inset; }
 .route-table.view header button:hover { background: @route_inset; color: @route_ink; }
 .route-note { border-top: 1px solid @route_line; padding: 8px 14px; color: @route_muted; font-size: 12px; }
 .route-warning, .route-detail-notice { color: @route_warning; background: @route_warn_bg; padding: 8px 12px; border-radius: 8px; }
+.route-progress text { color: @route_ink; font-weight: 600; font-size: 14px; }
 .route-progress progress { background: @route_primary; border: 0; border-radius: 5px; min-height: 5px; }
 .route-progress trough { background: @route_inset; border: 0; border-radius: 5px; min-height: 5px; }
 .route-shell scrollbar { background: transparent; border: 0; }

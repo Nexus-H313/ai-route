@@ -22,6 +22,8 @@ import yaml
 
 
 import core_runtime
+import singbox
+from pathlib import Path
 from targets import DEFAULT_PRESET, PRESETS, validate
 
 
@@ -101,6 +103,28 @@ class _CoreRejected(Exception):
     pass
 
 
+def _mihomo_probes(nodes, addresses, ports, token, interface):
+    configs, listeners = [], []
+    for i, (name, node) in enumerate(nodes.items()):
+        port = ports[name]
+        alias = f"route-{i}"
+        proxy = dict(node, name=alias, **{"interface-name": interface})
+        # Local probes must leave on the selected physical uplink.
+        proxy.pop("routing-mark", None)
+        configs.append(proxy)
+        listeners.append({"name": f"test-{i}", "type": "http", "listen": "127.0.0.1",
+                          "port": port, "proxy": alias,
+                          "users": [{"username": "probe", "password": token}]})
+    names = {n["server"] for n in nodes.values()}
+    # Static hosts are consulted ahead of OS DNS by the isolated core.
+    # Numeric IPs can be used directly and need no hosts entry.
+    host_map = {h: addresses[h] for h in names if str(h) != addresses[h]}
+    return {"mode": "rule", "log-level": "silent", "interface-name": interface,
+            "allow-lan": False, "hosts": host_map, "ipv6": any(":" in addresses[h] for h in names),
+            "tun": {"enable": False}, "dns": {"enable": False, "use-hosts": True},
+            "proxies": configs, "listeners": listeners, "rules": ["MATCH,REJECT"]}
+
+
 @contextlib.contextmanager
 def _listeners(nodes, addresses, interface, binary):
     # The private temporary directory holds only core cache files. The actual
@@ -108,38 +132,26 @@ def _listeners(nodes, addresses, interface, binary):
     with contextlib.ExitStack() as stack:
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="gemini-route-"))
         ports = {}
-        configs = []
-        listeners = []
         token = secrets.token_hex(14)
         with contextlib.ExitStack() as reservations:
-            for i, (name, node) in enumerate(nodes.items()):
+            for name in nodes:
                 handle = reservations.enter_context(socket.socket())
                 handle.bind(("127.0.0.1", 0))
                 port = handle.getsockname()[1]
                 ports[name] = port
-                alias = f"route-{i}"
-                proxy = dict(node, name=alias, **{"interface-name": interface})
-                # Local probes must leave on the selected physical uplink.
-                proxy.pop("routing-mark", None)
-                configs.append(proxy)
-                listeners.append({"name": f"test-{i}", "type": "http", "listen": "127.0.0.1",
-                                  "port": port, "proxy": alias,
-                                  "users": [{"username": "probe", "password": token}]})
-            names = {n["server"] for n in nodes.values()}
-            # Static hosts are consulted ahead of OS DNS by the isolated core.
-            # Numeric IPs can be used directly and need no hosts entry.
-            host_map = {h: addresses[h] for h in names if str(h) != addresses[h]}
-            config = {"mode": "rule", "log-level": "silent", "interface-name": interface,
-                      "allow-lan": False, "hosts": host_map, "ipv6": any(
-                          ":" in addresses[h] for h in names),
-                      "tun": {"enable": False}, "dns": {"enable": False, "use-hosts": True},
-                      "proxies": configs, "listeners": listeners, "rules": ["MATCH,REJECT"]}
             fd = os.memfd_create("gemini-route-config", os.MFD_CLOEXEC)
             output = stack.enter_context(os.fdopen(fd, "w+", encoding="utf-8"))
-            yaml.safe_dump(config, output, allow_unicode=True)
+            if Path(binary).name == "sing-box":
+                config = singbox.probes(nodes, addresses, ports, token, interface)
+                json.dump(config, output)
+                args = [binary, "run", "-D", directory, "-c", f"/proc/self/fd/{fd}"]
+            else:
+                config = _mihomo_probes(nodes, addresses, ports, token, interface)
+                yaml.safe_dump(config, output, allow_unicode=True)
+                args = [binary, "-d", directory, "-f", f"/proc/self/fd/{fd}"]
             output.flush()
             output.seek(0)
-        proc = subprocess.Popen([binary, "-d", directory, "-f", f"/proc/self/fd/{fd}"],
+        proc = subprocess.Popen(args,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, pass_fds=(fd,))
         def stop():
@@ -253,7 +265,8 @@ def _request(curl, port, token, endpoint, timeout):
         args += ["-H", "Content-Type: application/json", "--data", "{}"]
     started = time.monotonic()
     try:
-        run = subprocess.run([*args, endpoint.url], input=f'proxy-user = "probe:{token}"\n'.encode(),
+        credentials = f'proxy-user = "probe:{token}"\n'.encode() if token else b""
+        run = subprocess.run([*args, endpoint.url], input=credentials,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 2)
     except subprocess.TimeoutExpired:
         return _result("timeout", time.monotonic() - started)
@@ -288,9 +301,9 @@ def _batches(nodes, addresses, interface, binary, run, reject):
                 _batches(dict(subset), addresses, interface, binary, run, reject)
 
 
-def inspect_routes(nodes, *, resolve, interface, check, record, workers=2):
+def inspect_routes(nodes, *, resolve, interface, check, record, workers=2, engine="mihomo"):
     """Run independent, read-only diagnostics through each selected route."""
-    binary = core_runtime.binary()
+    binary = core_runtime.binary(engine)
     valid, invalid, addresses = _prepare(nodes,resolve,workers)
 
     def reject(name, reason):
@@ -318,7 +331,8 @@ def inspect_routes(nodes, *, resolve, interface, check, record, workers=2):
 
 
 def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, rounds=1,
-            interface=None, on_result=None, transport=False, preset=DEFAULT_PRESET):
+            interface=None, on_result=None, transport=False, preset=DEFAULT_PRESET, engine="mihomo",
+            locate=(), priority=None):
     """Return one record per node and round, invoking on_result in the calling thread.
 
     nodes is a name→Mihomo proxy mapping or a list of proxy definitions. resolve
@@ -339,7 +353,7 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
     if transport and len(nodes) > 5:
         raise ValueError("TCP 重传复核最多同时比较 5 条候选线路")
     curl = shutil.which("curl")
-    core = core_runtime.binary()
+    core = core_runtime.binary(engine)
     if not curl:
         raise RuntimeError("线路检测需要 curl")
     iface = interface or _uplink()
@@ -383,6 +397,9 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
                     row[slot] = _request(curl, port, token, endpoint, timeout)
             if transport:
                 row["transport"] = totals or None
+            if i == 1 and name in locate:
+                from coffee_check import exit_country
+                row["country"] = exit_country(port, token)
             return row
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
@@ -390,6 +407,9 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
             for i in range(1, rounds + 1):
                 order = list(listeners)
                 random.shuffle(order)
+                if priority:
+                    # Keep the random order within each priority tier.
+                    order.sort(key=lambda name: priority.get(name, 2))
                 futures = [pool.submit(sample, n, i) for n in order]
                 for task in concurrent.futures.as_completed(futures):
                     emit(task.result())

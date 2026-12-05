@@ -168,7 +168,8 @@ def _paired_transport(candidate_rows, base_rows):
     return all(abs(a - b) <= PAIR_GAP_SECONDS for a, b in zip(*times))
 
 
-def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, diversity=None, stable_primary=False):
+def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, diversity=None,
+           stable_primary=False, failover_only=False, same_region=()):
     """Return a suggested switch without mutating measurements or the selector.
 
     history[name] stores dicts with ts, gemini and antigravity. A missing key
@@ -188,6 +189,8 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
         return stay("当前线路缺少近期对照，继续采样")
     base_rows = rows[current]
     outage = all(not _ok(r) and now - r["ts"] <= FRESH_SECONDS for r in base_rows[-2:])
+    if failover_only and not outage:
+        return stay("保留当前主线，连续两轮有入口失败时才自动换线")
     established = stable_primary and last_switch > 0
     high_retrans = base.transport_level == "high"
     if not outage and not (established and high_retrans) and last_switch > 0 and now - last_switch < DWELL_SECONDS:
@@ -197,7 +200,7 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
                   and abs(s.last_ts - base.last_ts) <= PAIR_GAP_SECONDS]
     prefer_low = outage or base.transport_level == "high"
     path_order = diversity if outage and diversity else {}
-    candidates.sort(key=lambda x: (not x[1].ready, path_order.get(x[0], (False, False)),
+    candidates.sort(key=lambda x: (not x[1].ready, x[0] not in same_region, path_order.get(x[0], (False, False)),
                                    prefer_low and x[1].transport_level != "low", x[1].score,
                                    -x[1].success_rate, -x[1].samples, x[0]))
     if not candidates:

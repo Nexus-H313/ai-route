@@ -60,8 +60,11 @@ class FaultScanTests(unittest.TestCase):
         self.assertEqual(self.fixture.switches, [])
         self.assertEqual(routes.read_report("gemini")["current"], "A")
 
-    def test_better_candidate_can_switch_in_fault_check(self):
+    def test_fault_signal_keeps_healthy_primary_until_failures_are_confirmed(self):
         self.seed()
+        self.fault()
+        self.assertFalse(self.fixture.switches)
+        self.fixture.latency["gemini"]["A"] = None
         self.fault()
         self.assertEqual(self.fixture.switches, [("gemini", "A", "B")])
 

@@ -31,3 +31,10 @@
 !/work/
 /work/*
 !/work/test_*.py
+!/work/run-tests.sh
+!/outputs/gemini-route/runtime/LICENSE-sing-box
+!/outputs/gemini-route/runtime/qr-decode
+!/outputs/gemini-route/runtime/qr-decode.c
+!/outputs/gemini-route/runtime/LICENSE-quirc
+!/outputs/gemini-route/rules/
+!/outputs/gemini-route/rules/*

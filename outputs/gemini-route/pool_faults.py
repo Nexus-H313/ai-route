@@ -13,14 +13,23 @@ import subscription
 # Match the bundled core's TCP dial warnings for our explicit AI domain rules.
 # MATCH traffic also uses the default selector; it must never trigger an AI review.
 _DIAL = re.compile(r"^\[TCP\] dial (\S+) \(match DomainSuffix/([^()\s]+)\) .+? --> ([-.a-zA-Z0-9]+):443 error: ")
+_SING_DIAL = re.compile(r"^\[\d+ [^\]]+\] connection: open connection to ([-.a-zA-Z0-9]+):443 using outbound/")
 _GROUPS = {group: service for service, group in subscription.GROUPS.items()}
 
 
 def failed_service(event):
-    if not isinstance(event, dict) or event.get("type") != "warning":
+    if not isinstance(event, dict):
         return None
     payload = event.get("payload")
     if not isinstance(payload, str):
+        return None
+    if event.get("type") == "error":
+        match = _SING_DIAL.match(payload)
+        if match:
+            host = match[1].lower().rstrip(".")
+            return next((key for key, domains in subscription.SERVICE_DOMAINS.items()
+                         if any(host == d or host.endswith("." + d) for d in domains)), None)
+    if event.get("type") != "warning":
         return None
     match = _DIAL.match(payload)
     if not match:
@@ -54,7 +63,17 @@ class FaultListener:
 
         while not stop.is_set():
             if (not subscription.enabled() or not routes.scheduled_enabled()
-                    or not routes.preferences()["fault_checks"] or not subscription.sock_path().is_socket()):
+                    or not routes.preferences()["fault_checks"]):
+                stop.wait(2)
+                continue
+            state = subscription.engine_state()
+            credential = None
+            if state["name"] == "sing-box":
+                args = ["--config","-", f"http://127.0.0.1:{state['port']}/logs?level=warning"]
+                credential = ('header = "Authorization: Bearer ' + state["secret"] + '"\n').encode()
+            elif subscription.sock_path().is_socket():
+                args = ["--unix-socket", str(subscription.sock_path()), "http://localhost/logs?level=warning"]
+            else:
                 stop.wait(2)
                 continue
             env = dict(os.environ)
@@ -62,10 +81,12 @@ class FaultListener:
             try:
                 # The core exposes newline-delimited JSON over local HTTP. Poll
                 # the child only for shutdown; a quiet log stays subscribed.
-                with subprocess.Popen(["curl","-q","-fsSN","--unix-socket", str(subscription.sock_path()),
-                                       "http://localhost/logs?level=warning"], env=env, stdout=subprocess.PIPE,
+                with subprocess.Popen(["curl","-q","-fsSN", *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, bufsize=0) as reader:
                     try:
+                        if credential:
+                            reader.stdin.write(credential)
+                        reader.stdin.close()
                         with DefaultSelector() as selector:
                             selector.register(reader.stdout, EVENT_READ)
                             pending = b""

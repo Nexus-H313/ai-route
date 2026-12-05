@@ -63,13 +63,14 @@ class SettingsView:
                                 [(1800,"30 分钟"),(3600,"1 小时"),(7200,"2 小时")],
                                 "达到间隔后的下一次常规定时任务会全检；手动检测可随时开始。")
         switch = group(left, "主备切换")
+        self.toggle(switch, "故障时自动切换内核", "auto_core", "独立代理反复连接失败时，在后台验证备用内核。检测到正在传输的连接会延后接管。")
         self.toggle(switch, "自动优选", "auto_select", "允许在实测达到换线条件后切换节点。")
         self.choice(switch, "手动选线保护", "manual_seconds",
                     [(900,"15 分钟"),(1800,"30 分钟"),(3600,"1 小时")],
                     "应用于下次手动选线或识别到外部改选时；已开始的保护期按原到期时间结束。")
         link(switch, "选线规则", self.show_rules)
 
-        app = group(right, "应用设置")
+        appearance = group(right, "外观")
         self.themes = {}
         segments = style(Gtk.Box(spacing=0), "settings-segments")
         first = None
@@ -80,9 +81,7 @@ class SettingsView:
             self.themes[value] = tab
             tab.connect("toggled", self.theme_changed, value)
             segments.pack_start(tab, False, False, 0)
-        setting_row(app, "主题模式", segments)
-        link(app, "订阅管理", lambda: owner.navigate("sources"))
-        link(app, "本地代理", lambda: owner.navigate("proxy"))
+        setting_row(appearance, "主题模式", segments)
 
         runtime = group(right, "运行信息")
         self.source = text("", "route-kicker")
@@ -136,6 +135,7 @@ class SettingsView:
                 elif widget.get_active_id() != str(state[key]):
                     widget.set_active_id(str(state[key]))
             self.controls["fault_checks"].set_sensitive(scheduled)
+            self.controls["auto_core"].set_sensitive(scheduled and automatic)
             # Interval preferences can be set even before an independent subscription is added.
             self.source.set_text(source)
             self.target.set_text(PRESETS[preset].title)
@@ -167,8 +167,8 @@ class SettingsView:
     def show_rules(self):
         self.details("选线规则", [
             ("线路达标","最近连续三轮双端成功，近期成功率至少为 80%，两个入口的 P90 耗时均不超过 5 秒，且入口没有连续高重传。"),
-            ("主线与备线","已确定的多订阅主线持续达标时保持使用。备用线路优先选不同入口和不同订阅，并按当前 AI 服务复核。"),
-            ("故障接管","连续两轮有入口失败时可提前切线；持续高重传时比较有低重传证据的备线。手动保护期内保留所选线路。")
+            ("主线与备线","每个 AI 服务按自己的主线出口地区优先复核备线。主线连续两轮检测失败时，优先切到同地区已达标的线路。"),
+            ("故障接管","同地区没有达标备线时，再考虑其他可用线路。手动保护期内保留所选线路。")
         ])
 
     def show_decision(self):

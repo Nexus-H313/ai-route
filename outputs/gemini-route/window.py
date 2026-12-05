@@ -1,6 +1,7 @@
 """GTK desktop view of the local measurements and switch decisions."""
 
 import subprocess
+import socket
 import threading
 from pathlib import Path
 import time
@@ -14,6 +15,8 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 from appearance import load_style, set_mode
 from detail_view import ClaudeDetailPage
 from management_view import ManagementView
+from connections_view import ConnectionsView
+from subscription_stats_view import SubscriptionStatsView
 from home_view import HomeView
 from settings_view import SettingsView
 import route_tool
@@ -102,11 +105,13 @@ class RouteWindow(Gtk.ApplicationWindow):
         self.set_default_size(1120, 740)
         self.set_size_request(650, 470)
         self.action_error = ""
+        self.submitting_scans = set()
         self.report_key = None
         self.details = {}
         self.claude_report = {}
         self.detail_node = None
         self.syncing_target = False
+        self.pending_target = None
         self.list_position = None
         self.retest_error = ""
 
@@ -197,7 +202,9 @@ class RouteWindow(Gtk.ApplicationWindow):
         rail.pack_start(Gtk.Separator(), False, False, 10)
         section("工作区")
         nav_button("sources","订阅管理","folder-remote-symbolic")
+        nav_button("stats","订阅统计","utilities-system-monitor-symbolic")
         nav_button("proxy","本地代理","network-wired-symbolic")
+        nav_button("connections","最近连接","view-list-symbolic")
         nav_button("settings","设置","emblem-system-symbolic")
         self.rail_mode = styled(label(),"route-kicker")
         self.nav_labels.append(self.rail_mode)
@@ -213,13 +220,18 @@ class RouteWindow(Gtk.ApplicationWindow):
         self.home = HomeView(self.open_service, self.navigate, brand_pixbuf)
         self.stack.add_named(self.home.page, "home")
         self.management = ManagementView(self.change_source, self.remove_subscription,
-                                         self.launch_proxy_app, self.open_subscription)
+                                         self.launch_proxy_app, self.open_subscription, self.core_action, self.desktop_action)
         self.stack.add_named(self.management.sources_page, "sources")
         self.stack.add_named(self.management.proxy_page, "proxy")
+        self.stats_view = SubscriptionStatsView()
+        self.stack.add_named(self.stats_view.page, "stats")
+        self.connections_view = ConnectionsView()
+        self.stack.add_named(self.connections_view.page, "connections")
         self.settings_page = SettingsView(self)
         self.stack.add_named(self.settings_page.page, "settings")
         self.settings_error = ""
         self.source_stamp = object()
+        self.source_id = None
         toolbar = Gtk.Box(spacing=12)
         self.page_title = styled(label(),"route-page-title")
         toolbar.pack_start(self.page_title,True,True,0)
@@ -271,7 +283,8 @@ class RouteWindow(Gtk.ApplicationWindow):
         ranking_box = styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "route-card")
         body.pack_start(ranking_box, True, True, 0)
         ranking_header = styled(Gtk.Box(spacing=8), "route-section-head")
-        ranking_header.pack_start(styled(label("线路排名"), "route-title"), False, False, 0)
+        self.ranking_title = styled(label("线路排名"), "route-title")
+        ranking_header.pack_start(self.ranking_title, False, False, 0)
         ranking_header.pack_start(self.pass_count, True, True, 4)
         self.count = styled(label(), "route-kicker")
         self.detail_button = styled(Gtk.Button(label="查看详情"),"route-secondary")
@@ -337,6 +350,8 @@ class RouteWindow(Gtk.ApplicationWindow):
         self.sourcebar.show_all()
         self.management.sources_page.show_all()
         self.management.proxy_page.show_all()
+        self.stats_view.page.show_all()
+        self.connections_view.page.show_all()
         self.settings_page.page.show_all()
         self.home.page.show_all()
         overview.show_all()
@@ -406,7 +421,7 @@ class RouteWindow(Gtk.ApplicationWindow):
         self.refresh()
 
     def selected_claude_node(self):
-        if self.target.get_active_id() != "claude":
+        if self.target.get_active_id() != "claude" or not self.claude_report.get("table"):
             return None
         model, selected = self.tree.get_selection().get_selected()
         name = model[selected][0] if selected is not None else None
@@ -488,7 +503,7 @@ class RouteWindow(Gtk.ApplicationWindow):
             message = "暂时无法读取检测任务状态。"
         if not known:
             message = "这条线路已不在最近一次检测清单中。"
-        self.retest_button.set_sensitive(known and not busy)
+        self.retest_button.set_sensitive(known and not busy and self.pending_target is None)
         self.detail_notice.set_text(self.retest_error or message)
         self.detail_notice.set_visible(bool(self.retest_error or message))
 
@@ -509,13 +524,62 @@ class RouteWindow(Gtk.ApplicationWindow):
             doc = subscription.load()
             records = []
             for src in doc.get("sources", []):
-                update = "更新失败，沿用缓存" if src.get("attempt") else f"更新于 {clock(src['updated'])}"
-                records.append((src["label"], f"{len(src['nodes'])} 条线路 · {update}"))
+                kind = "本地文件" if "path" in src else "订阅链接"
+                detail = f"{kind} · {len(src['nodes'])} 条线路 · 节点更新于 {clock(src['updated'])}"
+                warning = subscription.refresh_warning(src)
+                if warning:
+                    detail += "\n" + warning
+                records.append((src["label"], detail, src.get("usage", {})))
             self.management.set_sources(records)
+            self.management.set_core_nodes(doc.get("nodes", []))
             self.source_stamp = stamp
+            self.source_id = doc.get("id")
         if page == "proxy":
+            engine = subscription.engine_state()["name"]
             ready = bool(stamp and subscription.sock_path().is_socket())
-            self.management.set_proxy(bool(stamp), ready, f"127.0.0.1:{subscription.PORT}")
+            if stamp and engine == "sing-box":
+                try:
+                    with socket.create_connection(("127.0.0.1", subscription.proxy_port()), timeout=0.1):
+                        ready = True
+                except OSError:
+                    ready = False
+            view = self.management
+            import system_proxy
+            try:
+                desktop_state = system_proxy.status()
+            except (RuntimeError, ValueError, OSError):
+                desktop_state = "unavailable"
+            view.desktop_command = "off" if desktop_state in ("on","external") else "on"
+            view.desktop_action.set_label("恢复原系统代理" if view.desktop_command == "off" else "设为系统代理")
+            idle = not (view.busy or view.core_busy or view.desktop_busy)
+            view.desktop_action.set_sensitive(idle and desktop_state != "unavailable" and (ready or view.desktop_command == "off"))
+            view.desktop_status.set_text({"on":"GNOME 系统代理已接管", "off":"GNOME 系统代理尚未接管",
+                                         "external":"系统代理已被其他程序修改", "unavailable":"系统代理设置暂不可用"}[desktop_state]
+                                         + " · 规则分流（大陆和局域网直连）")
+            view.follow.set_sensitive(bool(idle and ready))
+            with view.follow.handler_block(view.follow_handler):
+                view.follow.set_active_id(subscription.general_follow())
+            view.engine_label.set_text("代理内核 · " + engine)
+            automatic = bool(stamp and route_tool.auto_core_enabled())
+            status = "后台自动接管已启用" if automatic else "后台自动接管未启用"
+            recovery = route_tool.read_json("core-recovery.json")
+            if stamp and recovery.get("reason") and recovery.get("subscription") == self.source_id:
+                status += f" · {clock(recovery['last'])} {recovery['reason']}"
+            view.core_status.set_text(status)
+            free = bool(stamp and not view.core_busy and not view.busy)
+            other = "sing-box" if engine == "mihomo" else "Mihomo"
+            view.core_use.set_label("切换到 " + other)
+            record = route_tool.read_json("core-compare.json")
+            node = view.core_node.get_active_id()
+            view.core_use.set_sensitive(bool(free and record.get("passed") and record.get("active") == engine
+                                        and record.get("preset") == view.core_preset.get_active_id()
+                                        and (not node or record.get("node") == node)
+                                        and 0 <= time.time()-record.get("checked",0) <= 600))
+            view.core_compare.set_sensitive(free)
+            view.core_restore.set_sensitive(free and engine == "sing-box")
+            view.core_preset.set_sensitive(free)
+            view.core_node.set_sensitive(free)
+            self.management.set_proxy(bool(stamp), ready, f"127.0.0.1:{subscription.proxy_port()}")
 
     def remove_subscription(self, name):
         prompt = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
@@ -533,15 +597,28 @@ class RouteWindow(Gtk.ApplicationWindow):
         view = self.management
         if view.busy:
             return
-        view.busy = True
+        refreshing = action == "refresh"
+        if refreshing:
+            if name in view.refreshing or None in view.refreshing or (name is None and view.refreshing):
+                return
+            view.refreshing.add(name)
+            view.feedback.set_text("正在后台更新订阅。若线路有变化，会在当前检测结束后应用。")
+        else:
+            view.busy = True
+            view.feedback.set_text("正在处理订阅。")
         view.sync_actions()
-        view.feedback.set_text("正在处理订阅，已有检测完成后会继续。")
+        submitted_link, submitted_name = view.link.get_text(), view.name.get_text()
 
         def finish(message, success):
-            if success and action in ("import","import-clash"):
-                view.link.set_text("")
-                view.name.set_text("")
-            view.busy = False
+            if success and action in ("import","import-clash","import-file","import-qr"):
+                if view.link.get_text() == submitted_link and view.name.get_text() == submitted_name:
+                    if action == "import" and view.link.get_text().strip() == url:
+                        view.link.set_text("")
+                    view.name.set_text("")
+            if refreshing:
+                view.refreshing.discard(name)
+            else:
+                view.busy = False
             view.sync_actions()
             view.feedback.set_text(message)
             self.refresh()
@@ -556,6 +633,53 @@ class RouteWindow(Gtk.ApplicationWindow):
             else:
                 GLib.idle_add(finish, message, True)
         threading.Thread(target=run, daemon=True).start()
+
+    def core_action(self, action):
+        view = self.management
+        if view.core_busy or view.busy:
+            return
+        preset = view.core_preset.get_active_id()
+        node = view.core_node.get_active_id() or None
+        view.core_busy = True
+        view.core_result.set_text("正在对照检测同一条线路…" if action == "compare" else "正在切换本地代理内核…")
+        self.refresh_management()
+
+        def finish(message):
+            view.core_busy = False
+            view.core_result.set_text(message)
+            self.refresh()
+            return False
+
+        def run():
+            try:
+                message = route_tool.core_operation(action, preset, node)
+            except Exception as err:
+                message = str(err) if isinstance(err, RuntimeError) else "内核操作未完成。"
+            GLib.idle_add(finish, message)
+        threading.Thread(target=run, daemon=True).start()
+
+    def desktop_action(self, action, preset=None):
+        view = self.management
+        if view.desktop_busy or not action:
+            return
+        view.desktop_busy = True
+        view.desktop_feedback.set_text("正在更新代理设置…")
+        self.refresh_management()
+
+        def finish(message):
+            view.desktop_busy = False
+            view.desktop_feedback.set_text(message)
+            self.refresh_management()
+            return False
+
+        def run():
+            try:
+                message = route_tool.desktop_operation(action,preset)
+            except Exception as err:
+                message = str(err) if isinstance(err,RuntimeError) else "无法更新系统代理或分流设置。"
+            GLib.idle_add(finish,message)
+        threading.Thread(target=run,daemon=True).start()
+
 
     def launch_proxy_app(self, *_):
         try:
@@ -594,29 +718,53 @@ class RouteWindow(Gtk.ApplicationWindow):
         self.apply_setting("auto_select", toggle.get_active())
 
     def start_check(self, *_):
-        if self.detail_node:
+        if self.detail_node or not self.check.get_sensitive():
             return
         if not subscription.enabled() and not route_tool.control.verge_configured():
             self.open_subscription()
             return
-        self.check.set_sensitive(False)
-        try:
-            route_tool.request_full(self.target.get_active_id())
-            self.action_error = ""
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            self.action_error = "无法启动检测服务，请检查用户级 gemini-route.service。"
+        preset = self.target.get_active_id()
+        self.submitting_scans.add(preset)
+        self.action_error = ""
         self.refresh()
+
+        def finish(error):
+            self.submitting_scans.discard(preset)
+            if self.target.get_active_id() == preset:
+                self.action_error = error
+            self.refresh()
+            return False
+
+        def submit():
+            try:
+                route_tool.request_full(preset)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(finish, "未能提交全检，请重试。")
+            else:
+                GLib.idle_add(finish, "")
+        threading.Thread(target=submit, daemon=True).start()
 
     def change_target(self, selector):
         preset = selector.get_active_id()
         if preset not in PRESETS:
             return
+        self.pending_target = preset
+        self.refresh()
+
+    def viewed_target(self):
+        if self.pending_target is None:
+            return route_tool.get_preset()
         try:
-            route_tool.select_preset(preset)
+            route_tool.select_preset(self.pending_target, wait=False)
             self.action_error = ""
+        except BlockingIOError:
+            # Browse the cached report now. The GTK refresh timer retries the
+            # last requested target after the background worker releases it.
+            return self.pending_target
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             self.action_error = "检测目标切换未确认，请查看后台状态后重试。"
-        self.refresh()
+        self.pending_target = None
+        return route_tool.get_preset()
 
     def display_target(self, preset):
         if self.target.get_active_id() != preset:
@@ -634,8 +782,14 @@ class RouteWindow(Gtk.ApplicationWindow):
         self.foot.set_text(f"双端成功率要求两个入口同轮通过。P90 统计成功请求的耗时。{spec.description}")
 
     def refresh(self):
+        if self.stack.get_visible_child_name() == "stats":
+            self.stats_view.refresh()
+            return True
+        if self.stack.get_visible_child_name() == "connections":
+            self.connections_view.refresh()
+            return True
         try:
-            preset = route_tool.get_preset()
+            preset = self.viewed_target()
             report = route_tool.read_report(preset)
             if report.get("preset", DEFAULT_PRESET) != preset:
                 report = {}
@@ -665,7 +819,22 @@ class RouteWindow(Gtk.ApplicationWindow):
                 self.back_to_list()
         job_preset = job.get("preset", DEFAULT_PRESET)
         other_job = bool(job) and job_preset != preset
-        self.check.set_sensitive(not pending and (not job or other_job))
+        running = bool(job) and not other_job
+        full_scan = running and job.get("full_scan", job.get("phase") == "全量检测")
+        submitting = preset in self.submitting_scans
+        if submitting:
+            button_text = "正在提交…"
+        elif pending:
+            button_text = "全检已排队"
+        elif full_scan:
+            button_text = "全检进行中"
+        else:
+            button_text = "开始全检" if job else "开始检测"
+        if self.check.get_label() != button_text:
+            self.check.set_label(button_text)
+            icon_name = "content-loading-symbolic" if submitting or pending or full_scan else "media-playback-start-symbolic"
+            self.check.get_image().set_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
+        self.check.set_sensitive(self.pending_target is None and not (pending or submitting or full_scan))
         for button, handler, active in ((self.scheduled, self.schedule_handler, scheduled),
                                         (self.auto_select, self.auto_handler, not paused)):
             if button.get_active() != active:
@@ -682,7 +851,7 @@ class RouteWindow(Gtk.ApplicationWindow):
             self.settings_page.sync(prefs, scheduled, not paused, self.rail_mode.get_text(),
                                     preset, report, self.settings_error)
         current_row = next((r for r in report.get("table", []) if r["name"] == report.get("current")), None)
-        self.mode.set_text(route_tool.row_status(current_row) if current_row else "尚未检测")
+        self.mode.set_text(route_tool.row_status(current_row) if current_row else "检测中" if running else "等待检测")
         self.mode.set_tooltip_text("上次检测时主线的评估结果")
         ctx = self.mode.get_style_context()
         for css in ("state-good", "state-warning"):
@@ -707,7 +876,7 @@ class RouteWindow(Gtk.ApplicationWindow):
         hold = report.get("manual_until", 0)
         if hold > time.time():
             reason = f"保留手动选线至 {clock(hold)}"
-        if not reason and not node:
+        if not reason and not node and not (running or pending or submitting):
             reason = "点击“开始检测”生成此目标的线路排名。"
         backup = report.get("standby") if time.time() - (checked or 0) <= route_tool.ranking.PAIR_GAP_SECONDS else None
         self.backup.set_text(backup or "待确认")
@@ -733,14 +902,26 @@ class RouteWindow(Gtk.ApplicationWindow):
             text = f"{name}　{job.get('phase', '检测中')}"
             if total:
                 self.bar.set_fraction(min(1, count / total))
-                text += f"　{count} / {total} 轮"
+                unit = "条线路" if job.get("phase") == "全量检测" else "轮"
+                text += f"　{count} / {total} {unit}"
             else:
                 self.bar.pulse()
             self.bar.set_text(text)
-        key = (preset, report.get("checked"), report.get("current"))
+        preview = running and not report.get("table") and job.get("line_count") is not None
+        self.ranking_title.set_text("最近测完的线路" if preview else "线路排名")
+        if preview:
+            self.pass_count.set_text("完成后显示完整排名")
+        elif running and report.get("table"):
+            self.pass_count.set_text("显示上次检测结果")
+        progress_key = (job.get("started"), job.get("done")) if preview else None
+        key = (preset, report.get("checked"), report.get("current"), self.pending_target is not None, progress_key)
         if key != self.report_key:
             same_target = self.report_key is not None and self.report_key[0] == preset
-            self.rebuild(report, same_target)
+            if preview:
+                self.rebuild({"table":job.get("recent", [])}, same_target)
+                self.count.set_text(f"共 {job['line_count']} 条线路")
+            else:
+                self.rebuild(report, same_target)
             self.report_key = key
         elif preset == "claude":
             self.detail_button.set_sensitive(bool(self.selected_claude_node()))
@@ -771,6 +952,8 @@ class RouteWindow(Gtk.ApplicationWindow):
                 status = "当前 · " + status
             elif row["name"] == report.get("standby"):
                 status = "备线 · " + status
+            if "country" in row:
+                status += " · " + (row["country"] or "地区未知")
             rate = row.get("rate")
             g, a = row.get("gemini"), row.get("antigravity")
             desc = error_text(row["error"]) if row.get("error") else status
@@ -805,7 +988,7 @@ class RouteWindow(Gtk.ApplicationWindow):
     def pick_route(self, *_):
         model, active = self.tree.get_selection().get_selected()
         node = model[active][0] if active is not None else None
-        if node not in self.pick_rows or self.pick_busy:
+        if node not in self.pick_rows or self.pick_busy or self.pending_target is not None:
             return
         signature = self.pick_rows[node]
         context = self.pick_context
@@ -834,7 +1017,7 @@ class RouteWindow(Gtk.ApplicationWindow):
     def show_detail(self, selection):
         model, active = selection.get_selected()
         name = model[active][0] if active is not None else None
-        self.pick.set_sensitive(not self.pick_busy and name in self.pick_rows)
+        self.pick.set_sensitive(not self.pick_busy and self.pending_target is None and name in self.pick_rows)
         self.detail.set_text(f"{name}　{self.details.get(name, '')}" if name else "")
         self.detail.set_visible(bool(name))
         self.detail_button.set_sensitive(bool(self.selected_claude_node()))
