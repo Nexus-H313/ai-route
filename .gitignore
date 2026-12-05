@@ -7,6 +7,7 @@
 !/.github/workflows/
 /.github/workflows/*
 !/.github/workflows/*.yml
+!/LICENSE
 !/README.md
 !/README.zh-CN.md
 !/docs/
