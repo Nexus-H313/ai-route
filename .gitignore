@@ -2,6 +2,11 @@
 # workspace also contains private measurements, notes and generated packages.
 /*
 !/.gitignore
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/*.yml
 !/README.md
 !/outputs/
 /outputs/*

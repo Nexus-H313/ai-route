@@ -1,0 +1,88 @@
+name: Release Linux x86-64
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime verification and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            adwaita-icon-theme \
+            curl \
+            dbus-x11 \
+            gir1.2-ayatanaappindicator3-0.1 \
+            gir1.2-gtk-3.0 \
+            gsettings-desktop-schemas \
+            iproute2 \
+            python3-dbus \
+            python3-gi \
+            python3-gi-cairo \
+            python3-yaml \
+            xauth \
+            xvfb
+
+      - name: Fetch and verify bundled proxy cores
+        run: |
+          set -eu
+          cd outputs/gemini-route/runtime
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fL --retry 3 -o "$tmp/mihomo.gz" \
+            https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-amd64-compatible-v1.19.33.gz
+          (cd "$tmp" && echo '386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b  mihomo.gz' | sha256sum -c -)
+          gzip -dc "$tmp/mihomo.gz" > "$tmp/mihomo"
+          curl -fL --retry 3 -o "$tmp/sing-box.tar.gz" \
+            https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64.tar.gz
+          (cd "$tmp" && echo 'f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a  sing-box.tar.gz' | sha256sum -c -)
+          tar -xOzf "$tmp/sing-box.tar.gz" sing-box-1.14.7-linux-amd64/sing-box > "$tmp/sing-box"
+          cp qr-decode "$tmp/"
+          (cd "$tmp" && sha256sum -c -) < SHA256SUMS
+          install -m 755 "$tmp/mihomo" ./mihomo
+          install -m 755 "$tmp/sing-box" ./sing-box
+          ./mihomo -v
+          ./sing-box version
+          cd ../rules
+          sha256sum -c SHA256SUMS
+
+      - name: Run regression test suite
+        run: ./work/run-tests.sh
+
+      - name: Package release archive
+        run: |
+          set -eu
+          tar -czf ai-route-linux-x86_64.tar.gz \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            -C outputs gemini-route
+          sha256sum ai-route-linux-x86_64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          notes=$(printf 'Linux x86-64 安装包内含经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n解压后运行 `./install.sh`，然后从应用菜单启动 **Ferry** 或执行 `ai-route gui`。')
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" ai-route-linux-x86_64.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" \
+              ai-route-linux-x86_64.tar.gz \
+              SHA256SUMS.txt \
+              --title "${tag} — Linux x86-64" \
+              --notes "$notes" \
+              --generate-notes
+          fi
