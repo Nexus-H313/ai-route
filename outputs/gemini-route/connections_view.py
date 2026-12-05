@@ -35,13 +35,14 @@ class ConnectionsView:
             column.set_resizable(True)
             column.set_expand(index in (2, 4))
             self.tree.append_column(column)
+            if index == 1:
+                column.get_button().set_tooltip_text("“推断”表示根据旧端口转发匹配到的应用。")
         scroll = Gtk.ScrolledWindow()
         scroll.set_shadow_type(Gtk.ShadowType.IN)
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.add(self.tree)
         self.page.pack_start(scroll, True, True, 0)
-        self.page.pack_start(text("仅显示经过本工具的连接。旧端口转发能匹配到应用时标为「推断」。"
-                                  "每秒采样，短连接可能略过。", "route-kicker"), False, False, 0)
+        self.status.set_tooltip_text(f"每秒采样，短连接可能略过。最多保留 {history.MAX_ROWS} 条记录。")
         self.displayed = {}
         self.iters = {}
 
@@ -61,7 +62,7 @@ class ConnectionsView:
         live = saved.get("online") and now - saved.get("checked", 0) <= 18
         rows = history.recent(saved.get("rows", []), now)
         self.status.set_text(("正在记录" if live else "等待本地代理连接记录") +
-                             f"  ·  最近 24 小时内已记录 {len(rows)} 条，最多保留 {history.MAX_ROWS} 条")
+                             f" · 近 24 小时 {len(rows)} 条")
         data = []
         today = datetime.fromtimestamp(now).date()
         for row in rows:

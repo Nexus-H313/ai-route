@@ -1,6 +1,5 @@
-"""Private subscription storage and the independent loopback Mihomo instance."""
+"""Private subscription storage and the independent loopback proxy instance."""
 import contextlib
-from datetime import date
 import errno
 import fcntl
 import hashlib
@@ -9,16 +8,12 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-import re
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 import yaml
 
@@ -26,12 +21,15 @@ import control
 import desktop_routes
 import core_runtime
 import singbox
+import subscription_parser
+from subscription_parser import (
+    FIELDS, GROUP, GROUPS, MAX_BYTES, TYPES,
+    load_subscription_yaml, nodes_before_yaml_error, normalize_websocket,
+    parse, read_local, safe_options, subscription_usage,
+)
 
 DEFAULT_PORT = 8899
 LEGACY_PORT = 17893
-GROUP = "AI-ROUTE"
-# Keep the legacy Gemini group name so its persisted choice survives upgrades.
-GROUPS = {"gemini": GROUP, "claude": "AI-ROUTE-CLAUDE", "openai": "AI-ROUTE-GPT"}
 SERVICE_DOMAINS = {
     "gemini": ("gemini.google.com", "antigravity.google", "antigravity.google.com", "accounts.google.com",
                "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
@@ -41,16 +39,7 @@ SERVICE_DOMAINS = {
     "openai": ("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"),
 }
 UNIT = "gemini-route-proxy.service"
-MAX_BYTES = 8 * 1024 * 1024
-# Only import remote node descriptions. File-backed keys, helpers and top-level
-# subscription directives must not become local Mihomo configuration.
-TYPES = {"ss", "ssr", "vmess", "vless", "trojan", "hysteria2", "hysteria", "tuic",
-         "http", "socks5", "snell", "anytls"}
-FIELDS = set("""type name server port udp cipher password uuid alterId network tls servername
-sni skip-cert-verify client-fingerprint fingerprint alpn flow encryption reality-opts ws-opts
-grpc-opts http-opts h2-opts packet-encoding xudp username protocol protocol-param obfs
-obfs-param obfs-password auth auth-str up down ports hop-interval obfs-opts version token
-congestion-controller udp-relay-mode reduce-rtt plugin plugin-opts tfo ip-version""".split())
+UPLINK_FILE = "uplink.json"
 
 
 def directory():
@@ -173,188 +162,81 @@ def enabled():
     return (directory() / "source.json").is_file()
 
 
-def download(url, *, usage=None):
-    if (len(url) > 8192 or urlsplit(url).scheme not in ("http", "https")
-            or not urlsplit(url).hostname or any(c.isspace() for c in url)):
-        raise control.ControlError("请输入完整的 HTTP 或 HTTPS 订阅链接。")
+def power_settings():
     try:
-        request = Request(url, headers={"User-Agent": "clash.meta/ai-route", "Accept-Encoding": "identity"})
-        with urlopen(request, timeout=15) as response:
-            raw = response.read(MAX_BYTES + 1)
-            userinfo = response.headers.get("Subscription-Userinfo", "")
-    except HTTPError as err:
-        with err:
-            if err.code == 403:
-                try:
-                    reason = err.read(2048).strip().lower()
-                except (OSError, http.client.HTTPException):
-                    reason = b""
-                if b"subscribe refresh is locked" in reason and b"unlock it in your dashboard" in reason:
-                    raise control.ControlError("服务商已锁定订阅刷新（HTTP 403）。请到服务商的账户面板解锁后再更新。") from None
-                raise control.ControlError("订阅服务器拒绝了下载请求（HTTP 403）。") from None
-            raise control.ControlError(f"订阅服务器返回 HTTP {err.code}，下载失败。") from None
-    except (OSError, ValueError, http.client.HTTPException):
-        raise control.ControlError("订阅下载失败，请检查链接、网络或订阅有效期。") from None
-    return parse(raw, usage=usage, userinfo=userinfo)
+        return json.loads((directory() / "power.json").read_text())
+    except FileNotFoundError:
+        return {}  # Existing active installations predate the power switch.
 
 
-def normalize_websocket(node):
-    """Translate legacy Clash VMess websocket fields for the bundled core."""
-    if (node.get("type") != "vmess" or node.get("network") != "ws"
-            or not ("ws-path" in node or "ws-headers" in node)):
-        return node
-    result = dict(node)
-    options = result.get("ws-opts", {})
-    path = result.pop("ws-path", "")
-    headers = result.pop("ws-headers", {})
-    if not isinstance(options, dict) or not isinstance(path, str) or not isinstance(headers, dict):
-        return node  # Unsupported legacy fields are rejected by the existing whitelist.
-    result["ws-opts"] = {"path":path, "headers":headers, **options}
-    return result
+def stopped():
+    return power_settings().get("enabled") is False
 
 
-def load_subscription_yaml(raw):
-    aliases = sum(isinstance(token, yaml.tokens.AliasToken)
-                  for token in yaml.scan(raw, Loader=control._YAML_LOADER))
-    if aliases > 10000:
-        raise control.ControlError("订阅引用过多，请选择服务商提供的节点列表格式。")
-    return yaml.load(raw, Loader=control._YAML_LOADER)
+def require_running():
+    if stopped():
+        raise control.ControlError("请先启动代理。")
 
 
-def nodes_before_yaml_error(raw):
-    # Some feeds end midway through their rules. Only recover at a real root
-    # key boundary, keeping earlier anchors and validating the entire node list.
-    text = raw.decode("utf-8-sig")
-    tokens = iter(yaml.scan(text, Loader=control._YAML_LOADER))
-    found = False
-    for token in tokens:
-        if isinstance(token, yaml.tokens.KeyToken) and token.start_mark.column == 0:
-            if found:
-                return load_subscription_yaml(text[:token.start_mark.index])
-            key = next(tokens, None)
-            found = isinstance(key, yaml.tokens.ScalarToken) and key.value == "proxies"
+def _local_proxy_url():
+    if enabled() and not stopped():
+        try:
+            return f"http://127.0.0.1:{proxy_port()}"
+        except control.ControlError:
+            return None
     return None
 
 
-def subscription_usage(userinfo, entries):
-    info = {}
-    for field in userinfo.split(";"):
-        key, _, value = field.partition("=")
-        key, value = key.strip().lower(), value.strip()
-        if key in ("upload", "download", "total", "expire") and re.fullmatch(r"[0-9]{1,19}", value):
-            number = int(value)
-            if key == "expire" and number:
-                try:
-                    date.fromtimestamp(number)
-                except (OSError, OverflowError, ValueError):
-                    continue
-            info[key] = number
-    for item in entries:
-        name = item.get("name") if isinstance(item, dict) else None
-        if not isinstance(name, str) or len(name) > 200:
-            continue
-        # Some providers publish expiry and remaining bytes as display-only node names.
-        if "expire" not in info and "expires_on" not in info:
-            match = re.search(r"(?:套餐到期|订阅到期|到期时间|訂閱到期|到期時間)\s*[:：]\s*(长期有效|長期有效|永久有效|\d{4}-\d\d-\d\d)", name)
-            if match:
-                value = match[1]
-                if value in ("长期有效", "長期有效", "永久有效"):
-                    info["expire"] = 0
-                else:
-                    try:
-                        info["expires_on"] = date.fromisoformat(value).isoformat()
-                    except ValueError:
-                        pass
-        if "remaining" not in info and not (info.get("total") and "upload" in info and "download" in info):
-            match = re.search(r"(?:剩余流量|剩餘流量)\s*[:：]\s*(\d{1,12}(?:\.\d{1,6})?)\s*([KMGT]I?B|B)\b", name, re.I)
-            if match:
-                power = "BKMGT".index(match[2][0].upper())
-                info["remaining"] = round(float(match[1]) * 1024**power)
-    return info
-
-
-def parse(raw, *, usage=None, userinfo=""):
-    if len(raw) > MAX_BYTES:
-        raise control.ControlError("订阅文件超过 8 MiB。")
-    try:
-        doc = load_subscription_yaml(raw)
-    except (yaml.scanner.ScannerError, yaml.parser.ParserError) as error:
-        try:
-            doc = nodes_before_yaml_error(raw)
-        except (yaml.YAMLError, UnicodeError, RecursionError):
-            doc = None
-        if not isinstance(doc, dict) or not isinstance(doc.get("proxies"), list):
-            line = error.problem_mark.line + 1
-            raise control.ControlError(f"订阅 YAML 第 {line} 行附近有语法错误，无法读取完整节点列表。") from None
-    except (yaml.YAMLError, RecursionError, UnicodeError):
-        doc = None
-    entries = doc.get("proxies") if isinstance(doc, dict) else None
-    if not isinstance(entries, list):
-        raise control.ControlError("请选择含 proxies 节点列表的 Clash / Mihomo 配置。")
-    if len(entries) > 4096:
-        raise control.ControlError("单份订阅最多支持 4096 个节点。")
-    nodes = {}
-    skipped = 0
-    for node in entries:
-        if not isinstance(node, dict):
-            skipped += 1
-            continue
-        node = normalize_websocket(node)
-        name = node.get("name")
-        allowed = (isinstance(name, str) and 0 < len(name) <= 200 and name.isprintable()
-                   and not control._METADATA.search(name) and name.upper() not in
-                   {*GROUPS.values(), "GLOBAL", "DIRECT", "REJECT", "PASS", "COMPATIBLE", "REJECT-DROP"}
-                   and isinstance(node.get("type"), str) and node["type"] in TYPES and isinstance(node.get("server"), str)
-                   and node["server"] and str(node.get("port", "")).isascii()
-                   and str(node.get("port", "")).isdigit() and len(str(node["port"])) <= 5
-                   and 0 < int(node["port"]) <= 65535)
-        if not allowed or not node.keys() <= FIELDS or not safe_options(node, set()):
-            skipped += 1
-            continue
-        if name in nodes:
-            raise control.ControlError("订阅含重名节点，无法唯一识别线路。")
-        nodes[name] = dict(node, port=int(node["port"]))
-    if not nodes:
-        raise control.ControlError("订阅没有可独立探测的受支持节点。")
-    if usage is not None:
-        usage.update(subscription_usage(userinfo, entries))
-    return list(nodes.values()), skipped
-
-
-def safe_options(value, seen, depth=0):
-    if depth > 24:
-        return False
-    if isinstance(value, (dict, list)):
-        if id(value) in seen:
-            return False
-        seen.add(id(value))
-    if isinstance(value, dict):
-        return all(isinstance(k, str) and k.lower() not in
-                   {"path-to-client-cert", "ech-opts", "ech-config", "certificate", "private-key",
-                    "ca", "ca-str", "client-cert", "client-key", "plugin-path", "restls-script", "script"}
-                   and safe_options(v, seen, depth+1) for k, v in value.items())
-    if isinstance(value, list):
-        return all(safe_options(v, seen, depth+1) for v in value)
-    return type(value) in (int, bool, str, float) or value is None
+def download(url, *, usage=None):
+    return subscription_parser.download(url, usage=usage, open_fn=urlopen, local_proxy=_local_proxy_url)
 
 
 def dns_servers(iface):
-    servers = []
+    v4, v6 = [], []
     try:
         result = subprocess.check_output(["resolvectl", "dns", iface], timeout=3, text=True,
                                          stderr=subprocess.DEVNULL)
         for server in result.partition(":")[2].split():
-            addr = ipaddress.ip_address(server)
-            if addr.version == 4 and not addr.is_loopback and addr not in control._FAKE_IP:
-                servers.append(str(addr))
-    except (OSError, ValueError, subprocess.SubprocessError):
+            try:
+                addr = ipaddress.ip_address(server.split("%", 1)[0])
+            except ValueError:
+                continue
+            if addr.is_loopback or addr.is_link_local:
+                continue
+            if addr.version == 4 and addr not in control._FAKE_IP:
+                v4.append(str(addr))
+            elif addr.version == 6:
+                v6.append(str(addr))
+    except (OSError, subprocess.SubprocessError):
         pass
-    return servers
+    return v4 or v6
 
 
-def config(doc):
+def current_uplink():
     iface = control._uplink({})
-    servers = [f"{addr}#{iface}" for addr in dns_servers(iface)]
+    return {"interface": iface, "dns": dns_servers(iface)}
+
+
+def saved_uplink():
+    try:
+        data = json.loads((directory() / UPLINK_FILE).read_text())
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    if (isinstance(data, dict) and isinstance(data.get("interface"), str)
+            and isinstance(data.get("dns"), list)):
+        return data
+    return None
+
+
+def _mihomo_nameserver(addr, iface):
+    host = f"[{addr}]" if ":" in addr else addr
+    return f"{host}#{iface}"
+
+
+def config(doc, uplink=None):
+    info = uplink or current_uplink()
+    iface = info["interface"]
+    servers = [_mihomo_nameserver(addr, iface) for addr in info["dns"]]
     names = [node["name"] for node in doc["nodes"]]
     rules = [f"DOMAIN-SUFFIX,{domain},{GROUPS[service]}" for service, domains in SERVICE_DOMAINS.items()
              for domain in domains]
@@ -415,22 +297,24 @@ def core_args(config_path, state=None, check=False):
     return [binary, "-d", str(directory()), "-f", str(config_path)] + (["-t"] if check else [])
 
 
-def write_config(f, doc, state):
+def write_config(f, doc, state, uplink=None):
+    info = uplink or current_uplink()
     if state["name"] == "sing-box":
-        iface = control._uplink({})
-        cfg = singbox.service(doc["nodes"], iface, proxy_port(), GROUPS, SERVICE_DOMAINS, state, directory(), dns_servers(iface), general_follow())
+        cfg = singbox.service(doc["nodes"], info["interface"], proxy_port(), GROUPS, SERVICE_DOMAINS,
+                              state, directory(), info["dns"], general_follow())
         json.dump(cfg, f)
     else:
-        yaml.safe_dump(config(doc), f, allow_unicode=True)
+        yaml.safe_dump(config(doc, info), f, allow_unicode=True)
     f.flush()
+    return info
 
 
-def rendered_file(doc, state=None):
+def rendered_file(doc, state=None, uplink=None):
     state = state or engine_state()
     f = tempfile.NamedTemporaryFile(mode="w+", dir=private_dir(directory()),
                                     suffix=".json" if state["name"] == "sing-box" else ".yaml")
     try:
-        write_config(f, doc, state)
+        write_config(f, doc, state, uplink=uplink)
         return f
     except BaseException:
         f.close()
@@ -439,17 +323,56 @@ def rendered_file(doc, state=None):
 
 def serve():
     doc = load()
-    if not doc:
+    if not doc or stopped():
         return
     state = engine_state()
     choose_port(state)
+    info = current_uplink()
+    write_private(UPLINK_FILE, info)
     fd = os.memfd_create("ai-route-proxy")
     with os.fdopen(fd, "w") as f:
-        write_config(f, doc, state)
+        write_config(f, doc, state, uplink=info)
         os.lseek(fd, 0, os.SEEK_SET)
         args = core_args(f"/proc/self/fd/{fd}", state)
         os.set_inheritable(fd, True)
         os.execve(args[0], args, runtime_env())
+
+
+def reconcile_uplink():
+    """Reload the active core when the host switches its default uplink or DNS."""
+    if not enabled() or stopped():
+        return False
+    recorded = saved_uplink()
+    if not recorded:
+        return False
+    live = current_uplink()
+    if live == recorded:
+        return False
+    with source_lock():
+        if not enabled() or stopped():
+            return False
+        recorded = saved_uplink()
+        live = current_uplink()
+        if not recorded or live == recorded:
+            return False
+        doc = load()
+        if not doc:
+            return False
+        state = engine_state()
+        try:
+            previous = group_choices()
+        except control.ControlError:
+            previous = {}
+        with rendered_file(doc, state, uplink=live) as f:
+            check_file(f.name, state)
+            if state["name"] == "sing-box" or not previous:
+                systemctl("restart")
+            else:
+                api_put("/configs?force=true", {"path": f.name})
+            wait_ready()
+            restore_groups(doc, previous)
+            write_private(UPLINK_FILE, live)
+        return True
 
 
 def confirm_listener(pid):
@@ -564,17 +487,6 @@ def activate(url, label=None):
     return apply_pool(old, pool(old.get("id", entries[0]["id"]), entries))
 
 
-def read_local(path, *, usage=None):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise control.ControlError("请选择普通的 YAML 配置文件。")
-            return parse(stream.read(MAX_BYTES + 1), usage=usage)
-    except OSError:
-        raise control.ControlError("无法读取本地配置文件，请检查文件位置和读取权限。") from None
-
-
 def activate_file(path, label=None):
     if not path:
         raise control.ControlError("请选择本地配置文件。")
@@ -643,6 +555,14 @@ def apply_pool(old, doc):
     # A selector migration can reload the same pool while a metadata refresh
     # saves newer timestamps. Only an actual source mutation writes the pool.
     persist = old != doc
+    if stopped() or (not old and not power_settings()):
+        with rendered_file(doc) as f:
+            check_file(f.name)
+        if not old and not power_settings():
+            write_private("power.json", {"enabled": False})
+        if persist:
+            save(doc)
+        return doc
     previous = {}
     runtime = {}
     if old:
@@ -653,7 +573,8 @@ def apply_pool(old, doc):
             # activation to start the service from the validated disk cache.
             runtime = {}
         previous = {name:runtime[name]["now"] for name in GROUPS.values() if name in runtime}
-    with rendered_file(doc) as f:
+    live = current_uplink()
+    with rendered_file(doc, uplink=live) as f:
         check_file(f.name)
         if old and old["nodes"] == doc["nodes"] and len(previous) == len(GROUPS) and desktop_routes.selector(doc["nodes"]) in runtime:
             systemctl("enable", "--now")
@@ -671,6 +592,7 @@ def apply_pool(old, doc):
             systemctl("enable", "--now")
             wait_ready()
             restore_groups(doc, previous)
+            write_private(UPLINK_FILE, live)
         except Exception:
             if old:
                 if persist:
@@ -704,6 +626,7 @@ def restore_groups(doc, previous):
 
 
 def desktop_ready():
+    require_running()
     if not enabled():
         raise control.ControlError("请先导入自己的订阅。")
     doc = load()
@@ -828,10 +751,14 @@ def remove_source(label=None):
 
 def deactivate():
     import system_proxy
-    system_proxy.restore()
-    systemctl("disable", "--now")
+    if not stopped():
+        systemctl("disable", "--now")
+        system_proxy.direct(force=True)
     (directory() / "source.json").unlink(missing_ok=True)
     (directory() / "engine.json").unlink(missing_ok=True)
+    (directory() / UPLINK_FILE).unlink(missing_ok=True)
+    if not control.verge_configured():
+        write_private("power.json", {"enabled": False})
 
 
 def eligible_nodes(doc, name):
@@ -848,17 +775,20 @@ def profile_id(doc, engine):
 
 def resolve_relay(host, iface):
     # Ask the physical link first, even when the desktop has a Fake-IP TUN.
-    try:
-        answer = subprocess.check_output(["resolvectl", "--legend=no", "-4", "-i", iface,
-                                          "query", "--", host], timeout=4, stderr=subprocess.DEVNULL, text=True)
-        for field in answer.split():
-            try:
-                return str(ipaddress.IPv4Address(field))
-            except ValueError:
-                continue
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    for flag, addr_cls in (("-4", ipaddress.IPv4Address), ("-6", ipaddress.IPv6Address)):
+        try:
+            answer = subprocess.check_output(["resolvectl", "--legend=no", flag, "-i", iface,
+                                              "query", "--", host], timeout=4, stderr=subprocess.DEVNULL, text=True)
+            for field in answer.split():
+                try:
+                    return str(addr_cls(field.split("%", 1)[0]))
+                except ValueError:
+                    continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+    infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    infos.sort(key=lambda item: item[0] != socket.AF_INET)
+    return infos[0][4][0]
 
 
 class Inventory(control.RouteInventory):
@@ -900,6 +830,7 @@ def group_choices():
 
 
 def change_engine(doc, name, choices, selected=None, verify=None, replacements=None):
+    require_running()
     old = engine_state()
     if old["name"] == name:
         return
@@ -953,14 +884,8 @@ def switch(inventory, target):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["confirm-port"]:
-        if not enabled():
+        if not enabled() or stopped():
             sys.exit(0)
         confirm_listener(int(sys.argv[2]))
-        if (directory() / "desktop-proxy.json").is_file():
-            import system_proxy
-            try:
-                system_proxy.sync_port()
-            except (RuntimeError, ValueError, OSError) as err:
-                print(f"本地代理已就绪，桌面端口未同步：{err}", file=sys.stderr)
     else:
         serve()

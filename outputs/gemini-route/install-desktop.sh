@@ -19,13 +19,14 @@ write_entry() {
     cat > "$tmp" <<EOF
 [Desktop Entry]
 Type=Application
-Name=AI 线路优选
+Name=Ferry
+GenericName=AI 代理选线工具
 Comment=选择 AI 服务并比较代理线路
 Exec=/usr/bin/python3 "$app/route_tool.py" gui
 Icon=$app_id
 Terminal=false
 Categories=Network;
-Keywords=Gemini 线路优选;Gemini;Antigravity;GPT;ChatGPT;Codex;Claude;Clash;线路;节点;代理;
+Keywords=渡;相位;Xiangwei;ai-route;AI 线路优选;Gemini 线路优选;Gemini;Antigravity;GPT;ChatGPT;Codex;Claude;Clash;线路;节点;代理;
 StartupNotify=false
 $extra
 EOF

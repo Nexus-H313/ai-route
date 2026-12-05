@@ -3,7 +3,7 @@
 from gi.repository import Gtk, Pango
 
 from management_view import page, style, text
-from targets import PRESETS
+from targets import DEFAULT_PRESET, PRESETS
 
 
 def group(column, title):
@@ -38,12 +38,32 @@ def link(box, title, activated):
     return setting_row(box, title, arrow, activated=activated)
 
 
+def detail_section(title, metadata=None):
+    section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    heading = Gtk.Box(spacing=12)
+    heading.pack_start(text(title, "route-title"), True, True, 0)
+    if metadata:
+        stamp = text(metadata, "route-kicker")
+        stamp.set_xalign(1)
+        heading.pack_end(stamp, False, False, 0)
+    section.pack_start(heading, False, False, 0)
+    return section
+
+
+def detail_text(value):
+    item = text(value)
+    item.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    item.set_max_width_chars(48)
+    item.set_selectable(True)
+    return item
+
+
 class SettingsView:
     def __init__(self, owner):
         self.owner = owner
         self.controls = {}
         self.rendering = False
-        self.report = {}
+        self.preset = DEFAULT_PRESET
         self.page, body = page("设置")
         self.cards = Gtk.Box(spacing=12)
         self.cards.set_valign(Gtk.Align.START)
@@ -123,7 +143,7 @@ class SettingsView:
         self.cards.set_orientation(Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL)
         self.cards.set_homogeneous(wide)
 
-    def sync(self, values, scheduled, automatic, source, preset, report, error):
+    def sync(self, values, scheduled, automatic, source, preset, error):
         self.rendering = True
         try:
             self.themes[values["theme"]].set_active(True)
@@ -141,47 +161,93 @@ class SettingsView:
             self.target.set_text(PRESETS[preset].title)
             self.notice.set_text(error)
             self.notice.set_visible(bool(error))
-            self.report = report
+            self.preset = preset
         finally:
             self.rendering = False
 
-    def details(self, title, lines):
-        dialog = Gtk.Dialog(title=title, transient_for=self.owner, modal=True, destroy_with_parent=True)
-        dialog.set_default_size(410, -1)
-        dialog.add_button("关闭", Gtk.ResponseType.CLOSE)
-        box = dialog.get_content_area()
-        box.set_border_width(16)
-        box.set_spacing(12)
-        for key, value in lines:
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            col.pack_start(text(key,"route-kicker"), False, False, 0)
-            item = text(value)
-            item.set_max_width_chars(44)
-            item.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            item.set_selectable(True)
-            col.pack_start(item, False, False, 0)
-            box.pack_start(col, False, False, 0)
-        dialog.connect("response", lambda d,_: d.destroy())
+    def details(self, title, sections):
+        dialog = Gtk.Dialog(title=title, transient_for=self.owner, modal=True,
+                            destroy_with_parent=True, use_header_bar=True)
+        style(dialog, "route-shell")
+        header = dialog.get_header_bar()
+        header.set_show_close_button(True)
+        header.set_decoration_layout(":close")
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        body = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, border_width=20),
+                     "settings-detail-body")
+        body.set_valign(Gtk.Align.START)
+        for i, section in enumerate(sections):
+            if i:
+                body.pack_start(Gtk.Separator(), False, False, 0)
+            body.pack_start(section, False, False, 0)
+        scroll.add(body)
+        dialog.get_content_area().pack_start(scroll, True, True, 0)
+
+        # Wrapped labels must be measured at the opening width. Their height
+        # at GTK's minimum width can be many times the height of the text.
+        area = self.owner.get_display().get_monitor_at_window(self.owner.get_window()).get_workarea()
+        width = max(1, min(540, self.owner.get_allocated_width() - 32, area.width - 40))
+        limit = max(1, min(560, self.owner.get_allocated_height() - 92, area.height - 100))
+        body.show_all()
+        _, height = body.get_preferred_height_for_width(width)
+        scroll.set_min_content_height(min(height, limit))
+        dialog.set_default_size(width, -1)
+        dialog.connect("response", lambda d, _: d.destroy())
+        dialog.set_focus(scroll)
         dialog.show_all()
+        return dialog
 
     def show_rules(self):
-        self.details("选线规则", [
-            ("线路达标","最近连续三轮双端成功，近期成功率至少为 80%，两个入口的 P90 耗时均不超过 5 秒，且入口没有连续高重传。"),
-            ("主线与备线","每个 AI 服务按自己的主线出口地区优先复核备线。主线连续两轮检测失败时，优先切到同地区已达标的线路。"),
-            ("故障接管","同地区没有达标备线时，再考虑其他可用线路。手动保护期内保留所选线路。")
-        ])
+        rules = [
+            ("线路达标", "最近连续三轮双端成功，近期成功率至少为 80%，两个入口的 P90 耗时均不超过 5 秒，且入口没有连续高重传。"),
+            ("主线与备线", "每个 AI 服务按自己的主线出口地区优先复核备线。主线连续两轮失败、连续高重传，或同地区有持续明显更快（综合评分改善至少 20% 且 0.20 秒）的达标线路时自动切换。"),
+            ("故障与慢速接管", "当前线路断线、不达标或 P90 超过 2.5 秒时，也会跨地区切换到更快的可用线路。手动选线仅在表现良好时保留；需要完全锁死节点时可关闭「自动优选」。"),
+        ]
+        sections = []
+        for heading, rule in rules:
+            section = detail_section(heading)
+            section.pack_start(detail_text(rule), False, False, 0)
+            sections.append(section)
+        return self.details("选线规则", sections)
 
     def show_decision(self):
-        from route_tool import change_time
-        report = self.report
-        change = report.get("last_change") or {}
-        lines = [("最近检测", change_time(report.get("checked"))),
-                 ("当轮决定", report.get("reason") or "尚无检测记录")]
-        if change:
-            lines.extend([("最近换线", f"{change_time(change.get('ts'))}　{change.get('by','')}"),
-                          ("线路", f"{change.get('old','—')} → {change.get('new','—')}")])
-            if change.get("reason"):
-                lines.append(("换线原因",change["reason"]))
-        else:
-            lines.append(("最近换线","尚无换线记录"))
-        self.details("最近检测与换线",lines)
+        from route_tool import change_time, read_json, scoped_file
+
+        try:
+            reports = {key: read_json(scoped_file("report", key)) for key in PRESETS}
+        except (OSError, ValueError):
+            return self.details("最近检测与换线", [detail_text("暂时无法读取检测记录，请稍后再试。")])
+
+        report = reports[self.preset]
+        summary = detail_section(f"{PRESETS[self.preset].title} · 最近检测", change_time(report.get("checked")))
+        summary.pack_start(detail_text(report.get("reason") or "尚无检测记录"), False, False, 0)
+        sections = [summary]
+        changes = [(PRESETS[key].title, report["last_change"]) for key, report in reports.items()
+                   if report.get("last_change")]
+        for title, change in sorted(changes, key=lambda entry: entry[1].get("ts") or 0, reverse=True):
+            stamp = change_time(change.get("ts"))
+            if change.get("by"):
+                stamp += " · " + change["by"]
+            section = detail_section(f"{title} · 最近换线", stamp)
+            fields = [("原线路", change.get("old") or "—"), ("新线路", change.get("new") or "—")]
+            reason, _, region = (change.get("reason") or "").partition(" · 出口地区 ")
+            if reason:
+                fields.append(("原因", reason))
+            if region:
+                fields.append(("出口地区", region))
+            grid = Gtk.Grid(column_spacing=14, row_spacing=5)
+            for row, (caption, value) in enumerate(fields):
+                key = text(caption, "route-kicker")
+                key.set_valign(Gtk.Align.START)
+                key.set_margin_top(2)
+                item = detail_text(value)
+                item.set_hexpand(True)
+                key.set_mnemonic_widget(item)
+                grid.attach(key, 0, row, 1, 1)
+                grid.attach(item, 1, row, 1, 1)
+            section.pack_start(grid, False, False, 0)
+            sections.append(section)
+        if not changes:
+            sections.append(text("尚无换线记录", "route-muted"))
+        return self.details("最近检测与换线", sections)

@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the system proxy pointed at Ferry while its core is running
+BindsTo=gemini-route-proxy.service
+PartOf=gemini-route-proxy.service
+After=gemini-route-proxy.service
+
+[Service]
+ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/system_proxy.py"
+Restart=on-failure
+RestartSec=3
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1

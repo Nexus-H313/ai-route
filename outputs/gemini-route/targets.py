@@ -31,6 +31,30 @@ class Preset:
 
 
 DEFAULT_PRESET = "gemini"
+ENDPOINT_SLOTS = ("primary", "secondary")
+LEGACY_ENDPOINT_SLOTS = ("gemini", "antigravity")
+
+
+def slot_values(row):
+    """Read the two endpoint values from canonical or legacy keys, or None if incomplete."""
+    if not isinstance(row, dict):
+        return None
+    if all(key in row for key in ENDPOINT_SLOTS):
+        return row["primary"], row["secondary"]
+    if all(key in row for key in LEGACY_ENDPOINT_SLOTS):
+        return row["gemini"], row["antigravity"]
+    return None
+
+
+def slot_errors(row):
+    """Read the two endpoint error strings from canonical or legacy keys."""
+    if not isinstance(row, dict):
+        return ["", ""]
+    keys = (ENDPOINT_SLOTS if any(k in row or k + "_error" in row for k in ENDPOINT_SLOTS)
+            else LEGACY_ENDPOINT_SLOTS)
+    return [row.get(k + "_error", "") for k in keys]
+
+
 PRESETS = {
     "gemini": Preset(
         "gemini",

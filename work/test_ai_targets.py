@@ -317,7 +317,20 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(self.current, "B")
         self.assertEqual(len(self.switches), 1)
         self.assertEqual(routes.read_json("state-openai.json")["last_switch"], switch_time)
-        self.assertIn("保留当前主线",routes.read_report("openai")["reason"])
+        self.assertIn("30 分钟最短驻留期", routes.read_report("openai")["reason"])
+
+    def test_failed_switch_stays_visible_until_a_successful_change(self):
+        self.latency["gemini"]["A"] = None
+        with patch.object(routes.control, "switch", side_effect=routes.control.ControlError("出口超时")):
+            self.scan(force=True)
+        report = routes.read_json(routes.scoped_file("report", "gemini"))
+        self.assertEqual(report["switch_error"], "切换未确认：出口超时")
+        self.assertEqual(report["current"], "A")
+        target = next(row for row in report["table"] if row["name"] == "B")
+        routes.select_node("B", routes.selection(), report["context"], target["signature"])
+        updated = routes.read_report("gemini")
+        self.assertEqual(updated["current"], "B")
+        self.assertFalse(updated["switch_error"])
 
     def test_pick_from_compatibility_report_validates_then_holds(self):
         self.scan(force=True, observe=True)
@@ -354,6 +367,8 @@ class TargetTests(unittest.TestCase):
             routes.set_preference("review_seconds",True)
 
     def test_manual_selection_held_across_targets(self):
+        self.latency["claude"] = {"A": .4, "B": .42}
+        self.latency["openai"] = {"A": .2, "B": .22}
         self.scan(force=True, observe=True)
         self.current="B"  # the user changes the real selector outside this program
         routes.select_preset("claude")

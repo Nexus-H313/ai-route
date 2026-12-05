@@ -13,7 +13,7 @@ import time
 
 import control
 import desktop_routes
-import route_tool
+import storage
 import subscription
 import subscription_stats
 from subscription_stats import started_at
@@ -240,7 +240,7 @@ def run():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     try:
-        saved = route_tool.read_json(FILE)
+        saved = storage.read_json(FILE)
     except ValueError:
         saved = {}
     history = History(saved)
@@ -281,12 +281,12 @@ def run():
         state = (online, tuple((row["id"], row["start"], row["last"], row["active"], row["host"],
                                 row["app"], row["basis"], row["route"], row["group"]) for row in rows))
         if (state != last_state and now - last_write >= 2) or now - last_write >= 10:
-            route_tool.save_json(FILE, dict(checked=now, online=online, rows=rows))
+            storage.save_json(FILE, dict(checked=now, online=online, rows=rows))
             last_state, last_write = state, now
         stop.wait(1 if online else 3)
     if recorder is not None:
         recorder.close()
-    route_tool.save_json(FILE, dict(checked=int(time.time()), online=False,
+    storage.save_json(FILE, dict(checked=int(time.time()), online=False,
                                     rows=recent(history.rows.values(), int(time.time()))))
 
 

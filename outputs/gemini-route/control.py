@@ -336,17 +336,18 @@ def _uplink(config):
         if configured not in ("lo", tun) and (Path("/sys/class/net") / configured).exists():
             return configured
         raise ControlError("Clash 指定的出口网卡不可用。")
-    try:
-        raw = subprocess.check_output(["ip", "-j", "-4", "route", "show",
-                                       "table", "main", "default"], timeout=3,
-                                      stderr=subprocess.DEVNULL)
-        routes = [r for r in json.loads(raw) if r.get("dev") not in (None, "lo", tun)
-                  and not {"linkdown", "dead"}.intersection(r.get("flags", []))]
-        if routes:
-            return min(routes, key=lambda r: int(r.get("metric", 0)))["dev"]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    raise ControlError("无法识别可用于独立探测的 IPv4 出口网卡。")
+    for family in ("-4", "-6"):
+        try:
+            raw = subprocess.check_output(["ip", "-j", family, "route", "show",
+                                           "table", "main", "default"], timeout=3,
+                                          stderr=subprocess.DEVNULL)
+            routes = [r for r in json.loads(raw) if r.get("dev") not in (None, "lo", tun)
+                      and not {"linkdown", "dead"}.intersection(r.get("flags", []))]
+            if routes:
+                return min(routes, key=lambda r: int(r.get("metric", 0)))["dev"]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    raise ControlError("无法识别可用于独立探测的出口网卡。")
 
 
 def _add_specs(specs, entries, prefix="", suffix=""):

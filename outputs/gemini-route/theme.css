@@ -160,6 +160,8 @@ button.route-secondary:disabled { color: @route_secondary; background: @route_in
 
 .route-nav-name.compact-nav { font-size: 11px; font-weight: 500; }
 
+.settings-detail-body { color: @route_ink; }
+.settings-detail-body separator { min-height: 1px; background: @route_stroke; }
 .settings-group { background: @route_surface; border: 1px solid @route_line; border-radius: 9px; padding: 4px 12px; }
 .settings-heading { color: @route_ink; font-size: 15px; font-weight: 700; padding: 11px 4px 9px; }
 .settings-row { padding: 6px 5px; min-height: 32px; color: @route_ink; }

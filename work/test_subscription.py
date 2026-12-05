@@ -76,7 +76,10 @@ class SubscriptionTest(unittest.TestCase):
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, XDG_RUNTIME_DIR=self.temp))
         self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp)/"gemini-route"))
+        # These tests exercise an explicitly enabled proxy and its live cores.
+        sub.write_private("power.json", {"enabled": True})
         self.start = self.stack.enter_context(patch.object(route_tool, "start_worker"))
+        self.stack.enter_context(patch.object(control, "_uplink", return_value="lo"))
         self.proc = None
         self.stack.callback(self.stop)
         with socket.socket() as free:
@@ -132,6 +135,110 @@ class SubscriptionTest(unittest.TestCase):
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.assertEqual(get.returncode, 0)
             self.assertEqual(get.stdout, self.listener.payload)
+
+    def test_manual_power_import_stop_and_resume_with_real_core(self):
+        import system_proxy
+        desktop = system_proxy.Desktop(system_proxy.Gio.memory_settings_backend_new())
+        self.stack.enter_context(patch.object(system_proxy, "Desktop", return_value=desktop))
+        power = route_tool.power
+        (sub.directory() / "power.json").unlink()
+        with patch.object(power, "units") as units, patch.dict(os.environ, XDG_CURRENT_DESKTOP="GNOME"), patch.object(
+                system_proxy, "claim", wraps=system_proxy.claim) as takeover:
+            route_tool.change_source("import", self.url)
+            self.assertTrue(sub.stopped())
+            self.assertIsNone(self.proc)
+            self.start.assert_not_called()
+            takeover.assert_not_called()
+            units.assert_not_called()
+            before = sub.load()["id"]
+            power.set_running(True)
+            sub.desktop_ready()
+            self.assertIsNotNone(self.proc)
+            takeover.assert_called_once()
+            power.set_running(False)
+            self.assertIsNone(self.proc)
+            self.assertTrue(sub.stopped())
+            self.assertFalse(system_proxy.backup())
+            self.assertEqual(sub.load()["id"], before)
+            self.assertFalse((route_tool.STATE / "request-full").exists())
+            units.reset_mock()
+            self.start.reset_mock()
+            self.set_nodes("A", "C")
+            route_tool.change_source("refresh")
+            self.assertEqual([n["name"] for n in sub.load()["nodes"]], ["A", "C"])
+            self.assertFalse(route_tool.run_scan(scheduled=True))
+            route_tool.set_scheduled(False)
+            self.start.assert_not_called()
+            units.assert_not_called()
+            self.assertIsNone(self.proc)
+            power.set_running(True)
+            sub.desktop_ready()
+            self.assertFalse(route_tool.scheduled_enabled())
+            self.assertEqual(sub.load()["id"], before)
+            self.assertEqual(system_proxy.status(), "on")
+            power.set_running(False)
+
+    def test_start_and_stop_recover_from_stale_preference_and_failed_cleanup(self):
+        import system_proxy
+        power = route_tool.power
+        sub.write_private("power.json", {"enabled": False})
+        route_tool.change_source("import", self.url)
+        sub.write_private("power.json", {"enabled": True})
+        with patch.object(power, "units"), patch.object(system_proxy, "claim"), patch.object(
+                power, "runtime_state", side_effect=lambda _: "running" if self.proc else "stopped"), patch.object(
+                system_proxy, "direct", side_effect=[control.ControlError("清理失败"), "", ""]):
+            power.set_running(True)
+            sub.wait_ready()
+            pid = self.proc.pid
+            power.set_running(True)
+            self.assertEqual(self.proc.pid, pid)
+            with self.assertRaisesRegex(control.ControlError, "清理失败"):
+                power.set_running(False)
+            self.assertIsNone(self.proc)
+            self.assertTrue(sub.stopped())
+            self.assertFalse((route_tool.STATE / "request-full").exists())
+            power.set_running(False)
+            self.assertIsNone(self.proc)
+            power.set_running(True)
+            sub.wait_ready()
+            self.assertFalse(sub.stopped())
+            power.set_running(False)
+
+    def test_failed_start_rolls_back_and_can_immediately_retry(self):
+        import system_proxy
+        power = route_tool.power
+        sub.write_private("power.json", {"enabled": False})
+        route_tool.change_source("import", self.url)
+        with patch.object(power, "units") as units, patch.object(power, "runtime_state", return_value="failed"), patch.object(
+                system_proxy, "claim"), patch.object(system_proxy, "direct", side_effect=control.ControlError("清理失败")):
+            with patch.object(sub, "wait_ready", side_effect=control.ControlError("启动失败")):
+                with self.assertRaisesRegex(control.ControlError, "启动失败") as error:
+                    power.set_running(True)
+            self.assertIn("清理失败", str(error.exception))
+            self.assertTrue(sub.stopped())
+            self.assertIsNone(self.proc)
+            units.assert_any_call("reset-failed", sub.UNIT)
+            power.set_running(True)
+            sub.wait_ready()
+            self.assertFalse(sub.stopped())
+
+    def test_runtime_state_uses_unit_readiness_and_core_pid(self):
+        from types import SimpleNamespace
+        power = route_tool.power
+        for unit, active, substate, pid, expected in (
+                (sub.UNIT, "active", "running", "91", "running"),
+                (sub.UNIT, "active", "exited", "0", "unknown"),
+                (sub.UNIT, "activating", "start-post", "91", "starting"),
+                (sub.UNIT, "activating", "auto-restart", "0", "restarting"),
+                (sub.UNIT, "deactivating", "stop", "91", "stopping"),
+                (sub.UNIT, "failed", "failed", "0", "failed"),
+                (sub.UNIT, "inactive", "dead", "0", "stopped"),
+                (power.PATH_UNIT, "active", "waiting", "0", "running")):
+            with self.subTest(active=active, substate=substate), patch.object(subprocess, "run", return_value=SimpleNamespace(
+                    stdout=f"LoadState=loaded\nActiveState={active}\nSubState={substate}\nMainPID={pid}\n")):
+                self.assertEqual(power.runtime_state(unit), expected)
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("systemctl", 3)):
+            self.assertEqual(power.runtime_state(sub.UNIT), "unknown")
 
     def test_occupied_preferred_port_is_skipped_and_choice_survives_restart(self):
         preferred = sub.DEFAULT_PORT
@@ -540,12 +647,13 @@ class SubscriptionTest(unittest.TestCase):
             route_tool.set_paused(True)
             self.assertFalse(route_tool.automatic_recovery("openai",["A"]))
             route_tool.set_paused(False)
+            measure.assert_not_called()
+            # Manual selection protection on a service does not block emergency
+            # core recovery when the live proxy is failing; active transfers still defer it.
             key = route_tool.scoped_file("report","claude")
             route_tool.save_json(key,dict(manual_until=time.time()+60))
             self.assertFalse(route_tool.automatic_recovery("openai",["A"]))
             route_tool.save_json(key,{})
-            measure.assert_not_called()
-            self.assertFalse(route_tool.automatic_recovery("openai",["A"]))
             measure.assert_called_once()
             change.assert_not_called()
 

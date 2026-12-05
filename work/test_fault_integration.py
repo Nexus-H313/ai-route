@@ -61,6 +61,7 @@ class FaultScanTests(unittest.TestCase):
         self.assertEqual(routes.read_report("gemini")["current"], "A")
 
     def test_fault_signal_keeps_healthy_primary_until_failures_are_confirmed(self):
+        self.fixture.latency["gemini"] = {"A": 0.35, "B": 0.3}
         self.seed()
         self.fault()
         self.assertFalse(self.fixture.switches)
@@ -85,11 +86,16 @@ class FaultScanTests(unittest.TestCase):
     def test_external_manual_selection_is_respected(self):
         self.seed()
         self.fixture.current = "B"
-        self.fixture.latency["gemini"] = {"A": 0.2, "B": 6.0}
+        self.fixture.latency["gemini"] = {"A": 0.2, "B": 0.22}
         self.fault()
         self.assertEqual(self.fixture.switches, [])
         report = routes.read_report("gemini")
         self.assertGreater(report["manual_until"], report["checked"])
+        # If the manually selected route becomes clearly slow, switch to the faster one.
+        self.fixture.latency["gemini"] = {"A": 0.2, "B": 6.0}
+        self.fault()
+        self.assertEqual(self.fixture.switches, [("gemini", "B", "A")])
+        self.assertEqual(routes.read_report("gemini")["manual_until"], 0)
 
     def test_fault_preference_checked_before_and_after_measurement(self):
         self.seed()

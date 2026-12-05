@@ -1,6 +1,7 @@
 [Unit]
 Description=AI route subscription proxy
-Wants=gemini-route-connections.service
+Wants=gemini-route-connections.service gemini-route-desktop-watch.service
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/bin/python3 "%h/.local/share/gemini-route/subscription.py"

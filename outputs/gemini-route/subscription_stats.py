@@ -5,8 +5,9 @@ import math
 import re
 import sqlite3
 
-import route_tool
+import storage
 import subscription
+from targets import slot_values
 
 
 DATABASE = "subscription-stats.sqlite3"
@@ -31,7 +32,7 @@ def first_day(now, days):
 
 class Recorder:
     def __init__(self):
-        root = route_tool.STATE
+        root = storage.state_dir()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(root / DATABASE, timeout=1)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -67,17 +68,17 @@ class Recorder:
         if not catalog.labels:
             return
         for service in SERVICES:
-            filename = route_tool.scoped_file("state", service)
+            filename = storage.scoped_file("state", service)
             if not filename.startswith("imported-"):
                 continue
             try:
-                st = (route_tool.STATE / filename).stat()
+                st = (storage.state_dir() / filename).stat()
             except FileNotFoundError:
                 continue
             stamp = (st.st_ino, st.st_mtime_ns)
             if self.scan_stamps.get(service) == stamp:
                 continue
-            state = route_tool.read_json(filename)
+            state = storage.read_json(filename)
             samples = []
             for name, rounds in state.get("history", {}).items():
                 owner = state.get("owners", {}).get(name)
@@ -87,9 +88,9 @@ class Recorder:
                     ts = row.get("ts")
                     if not isinstance(ts, (float, int)) or not now - 31 * 86400 <= ts <= now:
                         continue
-                    if not all(k in row for k in route_tool.ENDPOINTS):
+                    values = slot_values(row)
+                    if values is None:
                         continue
-                    values = [row[k] for k in route_tool.ENDPOINTS]
                     if any(v is not None and (type(v) not in (int, float) or not math.isfinite(v) or v < 0)
                            for v in values):
                         continue
@@ -151,7 +152,7 @@ class Recorder:
 
 def report(days, service, now):
     """Read a consistent snapshot; each tested node and each service carries equal weight."""
-    path = route_tool.STATE / DATABASE
+    path = storage.state_dir() / DATABASE
     if not path.exists():
         return [], None
     where = "day BETWEEN ? AND ?"

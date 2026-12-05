@@ -54,7 +54,8 @@ class RankingTests(unittest.TestCase):
         self.assertFalse(run().stats["a"].ready)
         self.assertTrue(run().stats["a"].service_ready)
         self.assertIsNone(run(last_switch=NOW-120).target)
-        self.assertIsNone(run(manual_until=NOW+3).target)
+        # Sustained high TCP retrans overrides manual hold to switch to a clean candidate.
+        self.assertEqual(run(manual_until=NOW+3).target, "b")
         history["b"] = self.transport_rows([(1.05, .60)] * 3,[clean] * 3)
         self.assertEqual(run().target, "b")  # TCP recovery, despite a slower cold response.
         history["b"] = self.transport_rows([(5.1, .60)] * 3, [clean] * 3)
@@ -147,7 +148,20 @@ class RankingTests(unittest.TestCase):
         self.assertIsNone(choose([(None, .3), (.5, None)],[(7, .2)] * 3).target)
         self.assertIsNone(choose([(None, .3), (.5, None)],[(None, .3)] * 3).target)
         self.assertIsNone(choose([(None, .3), (.5, None)],[(.5, .3)] * 2).target)
-        self.assertIsNone(choose([(None, .3), (.5, None)],[(.5, .3)] * 3, manual_until=NOW+60).target)
+        # Availability and speed optimization override manual hold on failed or
+        # clearly slower nodes, while a comparable healthy manual choice stays.
+        failover = choose([(None, .3), (.5, None)], [(.5, .3)] * 3, manual_until=NOW + 60)
+        self.assertEqual("b", failover.target)
+        self.assertIn("优先保障可用", failover.reason)
+        faster = choose([(2.0, 1.0)] * 3, [(.4, .2)] * 3, manual_until=NOW + 60)
+        self.assertEqual("b", faster.target)
+        self.assertIn("手动所选线路偏慢", faster.reason)
+        self.assertIsNone(choose([(.5, .3)] * 3, [(.45, .28)] * 3, manual_until=NOW + 60).target)
+        # Cross-region switch happens when active route is slow (>2.5s), not when healthy at 1.0s.
+        self.assertIsNone(decide({"a": rows([(1.0, .8)] * 3), "b": rows([(.2, .2)] * 3)},
+                                 ["a", "b"], "a", NOW, same_region={"a"}).target)
+        self.assertEqual("b", decide({"a": rows([(3.0, 2.8)] * 3), "b": rows([(.4, .3)] * 3)},
+                                     ["a", "b"], "a", NOW, same_region={"a"}).target)
 
     def test_reliability_and_dwell(self):
         poor = [(1.1, .3), (None, .3), (1.1, .3), (None, .3), (1.1, .3), (1.1, .3)]

@@ -42,6 +42,13 @@ class SubscriptionStatsView:
             col.set_expand(i == 0)
             col.set_resizable(True)
             tree.append_column(col)
+            if i == 1:
+                col.get_button().set_tooltip_text("两个入口同轮成功的比例，先按节点、再按服务等权平均。"
+                                                  "带 * 表示样本不足，每项服务至少需 10 轮才能参与领先比较。")
+            elif i == 5:
+                col.get_button().set_tooltip_text("按首次观测计数，短连接可能漏计。")
+            elif i == 6:
+                col.get_button().set_tooltip_text("已观测的上传和下载流量之和。")
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.set_shadow_type(Gtk.ShadowType.IN)
@@ -49,8 +56,6 @@ class SubscriptionStatsView:
         self.page.pack_start(scroll, True, True, 0)
         self.note = text("", "route-kicker")
         self.page.pack_start(self.note, False, False, 0)
-        self.page.pack_start(text("一轮检测的两个入口均通过才算成功。先按节点等权，再按服务等权。"
-                                  "* 表示样本不足，每项服务至少 10 轮才参与领先比较。", "route-kicker"), False, False, 0)
         self.busy = self.closed = False
         self.loaded = None
         self.next_read = 0
@@ -97,7 +102,7 @@ class SubscriptionStatsView:
             try:
                 sources = subscription.enabled()
                 rows, began = stats.report(*key, time.time()) if sources else ([], None)
-                notice = "" if sources else "导入订阅后可在这里比较稳定性与用量。"
+                notice = "" if sources else "请先在「订阅管理」添加订阅。"
             except (OSError, sqlite3.Error, ValueError):
                 rows, began, notice = [], None, "暂时无法读取统计，将自动重试。"
             GLib.idle_add(self.show_result, key, rows, began, notice)
@@ -115,7 +120,7 @@ class SubscriptionStatsView:
         if not notice:
             if began:
                 stamp = datetime.fromtimestamp(began).strftime("%m-%d %H:%M")
-                notice = f"用量自 {stamp} 起采样。连接按首次观测计数，流量为观测到的上传和下载，短连接可能漏计。"
+                notice = f"用量统计始于 {stamp}"
             else:
                 notice = "等待本地代理开始记录用量。"
         self.note.set_text(notice)

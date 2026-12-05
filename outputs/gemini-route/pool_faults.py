@@ -8,6 +8,7 @@ import threading
 import time
 
 import control
+import storage
 import subscription
 
 # Match the bundled core's TCP dial warnings for our explicit AI domain rules.
@@ -59,11 +60,9 @@ class FaultListener:
             self.changed.set()
 
     def follow(self, stop):
-        import route_tool as routes
-
         while not stop.is_set():
-            if (not subscription.enabled() or not routes.scheduled_enabled()
-                    or not routes.preferences()["fault_checks"]):
+            if (not subscription.enabled() or not storage.scheduled_enabled()
+                    or not storage.preferences()["fault_checks"]):
                 stop.wait(2)
                 continue
             state = subscription.engine_state()
@@ -93,8 +92,8 @@ class FaultListener:
                             check_settings = time.monotonic() + 2
                             while not stop.is_set():
                                 if time.monotonic() >= check_settings:
-                                    if (not subscription.enabled() or not routes.scheduled_enabled()
-                                            or not routes.preferences()["fault_checks"]):
+                                    if (not subscription.enabled() or not storage.scheduled_enabled()
+                                            or not storage.preferences()["fault_checks"]):
                                         break
                                     check_settings = time.monotonic() + 2
                                 if not selector.select(.5):

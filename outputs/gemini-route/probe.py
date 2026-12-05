@@ -28,30 +28,39 @@ from targets import DEFAULT_PRESET, PRESETS, validate
 
 
 def _uplink():
-    raw = subprocess.check_output(["ip", "-j", "-4", "route", "show", "table", "main",
-                                   "default"], timeout=5)
-    routes = [r for r in json.loads(raw) if r.get("dev") and r["dev"] != "lo"]
-    if not routes:
-        raise RuntimeError("找不到可用于节点探测的 IPv4 默认出口")
-    return min(routes, key=lambda r: r.get("metric", 0))["dev"]
+    for family in ("-4", "-6"):
+        try:
+            raw = subprocess.check_output(["ip", "-j", family, "route", "show", "table", "main",
+                                           "default"], timeout=5, stderr=subprocess.DEVNULL)
+            routes = [r for r in json.loads(raw) if r.get("dev") and r["dev"] != "lo"
+                      and not {"linkdown", "dead"}.intersection(r.get("flags", []))]
+            if routes:
+                return min(routes, key=lambda r: int(r.get("metric", 0)))["dev"]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    raise RuntimeError("找不到可用于节点探测的默认出口")
 
 
 def _resolve_api(socket_path, host):
-    query = urllib.parse.urlencode({"name": host, "type": "A"})
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(5)
-        sock.connect(os.fspath(socket_path))
-        client = http.client.HTTPConnection("localhost")
-        client.sock = sock
-        try:
-            client.request("GET", "/dns/query?" + query)
-            response = client.getresponse()
-            if response.status != 200:
-                raise ValueError("DNS")
-            answers = json.load(response).get("Answer", [])
-        finally:
-            client.close()
-    return next(a["data"] for a in answers if a.get("type") == 1)
+    for qtype, rtype in (("A", 1), ("AAAA", 28)):
+        query = urllib.parse.urlencode({"name": host, "type": qtype})
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(os.fspath(socket_path))
+            client = http.client.HTTPConnection("localhost")
+            client.sock = sock
+            try:
+                client.request("GET", "/dns/query?" + query)
+                response = client.getresponse()
+                if response.status != 200:
+                    raise ValueError("DNS")
+                answers = json.load(response).get("Answer", [])
+            finally:
+                client.close()
+        match = next((a["data"] for a in answers if a.get("type") == rtype), None)
+        if match:
+            return match
+    raise StopIteration
 
 
 def _address(host, resolver):
@@ -183,8 +192,9 @@ def _listeners(nodes, addresses, interface, binary):
 
 def _socket_snapshot(ss, pid, address, port):
     """Obtain two TCP_INFO byte counters per inode; missing access is unknown."""
+    dst = f"[{address}]" if ":" in address else address
     try:
-        cmd = [ss, "-Htinep", "state", "established", "dst", address,
+        cmd = [ss, "-Htinep", "state", "established", "dst", dst,
                "and", "dport", "=", str(port)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=.8)
     except (OSError, subprocess.SubprocessError):
@@ -291,13 +301,14 @@ def _batches(nodes, addresses, interface, binary, run, reject):
     try:
         with _listeners(nodes, addresses, interface, binary) as (ports, token, pid):
             run({n: (port, token, pid) for n, port in ports.items()})
-    except _CoreRejected:
+    except (_CoreRejected, singbox.Unsupported) as err:
         if len(nodes) == 1:
-            reject(next(iter(nodes)), "invalid-node-config")
+            reason = "unsupported-node-config" if isinstance(err, singbox.Unsupported) else "invalid-node-config"
+            reject(next(iter(nodes)), reason)
         else:
             items = list(nodes.items())
             split = len(items) // 2
-            for subset in (items[:split],items[split:]):
+            for subset in (items[:split], items[split:]):
                 _batches(dict(subset), addresses, interface, binary, run, reject)
 
 
@@ -423,8 +434,9 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
                 try:
                     ports, token, pid = stack.enter_context(_listeners({n: config}, addresses, iface, core))
                     listeners[n] = (ports[n], token, pid)
-                except _CoreRejected:
-                    emit_failure(n, "invalid-node-config")
+                except (_CoreRejected, singbox.Unsupported) as err:
+                    reason = "unsupported-node-config" if isinstance(err, singbox.Unsupported) else "invalid-node-config"
+                    emit_failure(n, reason)
             sample_rounds(listeners)
     else:
         _batches(valid,addresses,iface,core,sample_rounds,emit_failure)

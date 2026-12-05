@@ -308,11 +308,6 @@ class HomeView:
         self.trend_scale = text("", "route-kicker")
         box.pack_start(self.trend_scale, False, False, 0)
         body.pack_start(box,False,False,0)
-        history = card()
-        history.pack_start(text("最近换线", "route-title"),False,False,0)
-        self.change = text("", "route-muted")
-        history.pack_start(self.change,False,False,0)
-        body.pack_start(history,False,False,0)
 
     def set_wide(self, wide):
         direction = Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL
@@ -320,9 +315,8 @@ class HomeView:
         self.tools.set_orientation(direction)
         self.trend.set_wide(wide)
 
-    def sync(self, reports, source, scheduled, automatic, job, active):
+    def sync(self, reports, source, scheduled, automatic, job):
         now = time.time()
-        latest = None
         for key, report in reports.items():
             primary, backup, stamp = self.fields[key]
             primary.set_text(report.get("current") or "等待检测")
@@ -333,34 +327,23 @@ class HomeView:
             backup.set_tooltip_text(spare)
             when = time.strftime("%m-%d %H:%M", time.localtime(checked)) if checked else "—"
             stamp.set_text("上次检测　" + when)
-            change = report.get("last_change")
-            if change and (not latest or change["ts"] > latest[1]["ts"]):
-                latest = key, change
         count, failures, upper = self.trend.update(reports, now)
         self.trend.set_visible(bool(count))
         self.trend_status.set_text(f"近 1 小时  ·  {count} 次复核" if count else "近 1 小时")
         if count:
             notes = []
             if count > failures:
-                notes.append(f"统一刻度  0–{upper} 秒")
+                notes.append(f"0–{upper} 秒")
             if failures:
                 notes.append(f"◇  {failures} 次探测失败")
             scale = "     ".join(notes)
         else:
-            scale = "暂无趋势记录，下一次主线复核后显示。"
+            scale = "暂无复核记录"
         self.trend_scale.set_text(scale)
+        self.trend_scale.set_tooltip_text("三项服务使用相同的响应时间刻度。" if count > failures else None)
         self.source.set_text(source)
         status = "定时检测已开启" if scheduled else "手动检测"
         status += " · " + ("允许自动换线" if automatic else "仅检测")
         if job and job.get("preset") in PRESETS:
             status += "\n正在检测 " + PRESETS[job["preset"]].title
-        elif scheduled and not active:
-            status += " · Clash 按当前目标选线"
         self.automation.set_text(status)
-        if latest:
-            key, event = latest
-            stamp = time.strftime("%m-%d %H:%M",time.localtime(event["ts"]))
-            info = f"{stamp}　{PRESETS[key].title}　{event.get('old','—')} → {event.get('new','—')}"
-            self.change.set_text(info + "\n" + (event.get("reason") or event.get("by","")))
-        else:
-            self.change.set_text("尚无换线记录")

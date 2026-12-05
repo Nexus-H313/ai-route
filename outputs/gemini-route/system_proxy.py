@@ -1,6 +1,10 @@
-"""Manage only the GNOME proxy keys this application owns."""
+"""Keep the GNOME desktop and user-session proxy in sync with Ferry."""
+from contextlib import contextmanager
+import fcntl
 import json
 import os
+import subprocess
+import sys
 
 from gi.repository import Gio, GLib
 
@@ -8,7 +12,7 @@ import subscription
 from control import ControlError
 
 BACKUP = "desktop-proxy.json"
-OPT_OUT = "desktop-proxy-opt-out.json"
+PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
 
 
 def target():
@@ -62,12 +66,13 @@ class Desktop:
 
 def backup():
     try:
-        data = json.loads((subscription.directory()/BACKUP).read_text())
+        saved = json.loads((subscription.directory() / BACKUP).read_text())
     except FileNotFoundError:
         return None
-    if not isinstance(data,dict) or set(data.get("original", {})) != set(target()) or set(data.get("applied", {})) != set(target()):
-        raise ControlError("系统代理恢复记录无法读取。")
-    return data
+    # Older versions also saved the previous desktop proxy here.
+    if not isinstance(saved, dict) or not isinstance(saved.get("applied"), dict):
+        raise ControlError("系统代理状态记录无法读取。")
+    return saved
 
 
 def status():
@@ -77,92 +82,125 @@ def status():
     return "on" if Desktop().read(saved["applied"]) == saved["applied"] else "external"
 
 
-def still_owned(saved, current):
-    # A protocol's host and port form one endpoint. An external edit transfers
-    # ownership of that endpoint, even if some individual values still match.
-    applied = saved["applied"]
-    owned = {}
-    for protocol in ("http","https","ftp","socks"):
-        keys = [key for key in applied if key.startswith(protocol + "/")]
-        if all(current[key] == applied[key] for key in keys):
-            owned.update({key:saved["original"][key] for key in keys})
-    if len(owned) == len(applied)-1 and current["mode"] == applied["mode"]:
-        owned["mode"] = saved["original"]["mode"]
-    return owned
+def gnome_session():
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    if desktop:
+        return "gnome" in desktop.lower().split(":")
+    # The user service manager can start before GNOME imports its environment.
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                         "NameHasOwner", GLib.Variant("(s)", ("org.gnome.Shell",)), None,
+                         Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
 
 
-def enable():
-    subscription.desktop_ready()
-    desktop = Desktop()
-    applied = target()
-    saved = backup()
-    current = desktop.read(applied)
-    if saved and current == saved["applied"] == applied:
-        return "系统代理已由 ai-route 接管。"
-    original = desktop.read(applied, user=True)
-    if saved:
-        original.update(still_owned(saved,current))
-    # Save before committing the single delayed GSettings transaction, including across process exits.
-    subscription.write_private(BACKUP, {"original":original, "applied":applied})
-    desktop.apply(applied)
-    if desktop.read(applied) != applied:
-        raise ControlError("桌面未确认系统代理变更。")
-    return "已接管 GNOME 系统代理。"
+@contextmanager
+def desktop_lock():
+    with (subscription.private_dir(subscription.directory()) / "desktop.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
-def on_first_source():
-    if "gnome" not in os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":"):
+def session_environment(address):
+    # D-Bus activation cannot unset variables. Empty proxy values select direct access.
+    try:
+        subprocess.run(["dbus-update-activation-environment", "--systemd",
+                        *(f"{key}={address}" for key in PROXY_ENV)], check=True, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError) as err:
+        raise ControlError("用户会话的代理环境未能同步。") from err
+
+
+def claim(*, refresh_environment=True):
+    if not gnome_session():
         return ""
-    if (subscription.directory() / OPT_OUT).exists() or backup():
-        return ""
-    if Desktop().read(["mode"])["mode"] != "none":
-        return "已保留桌面现有的系统代理设置。"
-    return enable()
+    with desktop_lock():
+        if subscription.stopped() or not subscription.enabled():
+            return ""
+        desk = Desktop()
+        desired = target()
+        saved = backup()
+        owned = saved is not None and saved["applied"] == desired
+        current = desk.read(desired)
+        if owned and current == desired and not refresh_environment:
+            return "系统代理已由 Ferry 接管。"
+        subscription.wait_ready()
+        if not owned:
+            subscription.write_private(BACKUP, {"applied": desired})
+        if current != desired:
+            desk.apply(desired)
+            if desk.read(desired) != desired:
+                raise ControlError("桌面未确认系统代理变更。")
+        session_environment(f"http://127.0.0.1:{desired['http/port']}")
+    return "系统代理已由 Ferry 接管。"
 
 
-def set_enabled(enabled):
-    if enabled:
-        message = enable()
-        (subscription.directory() / OPT_OUT).unlink(missing_ok=True)
-    else:
-        message = restore()
-        subscription.write_private(OPT_OUT, True)
-    return message
+def direct(*, force=False):
+    with desktop_lock():
+        if not backup() and not (force and gnome_session()):
+            return ""
+        desk = Desktop()
+        desk.apply({"mode": "none"})
+        if desk.read(["mode"])["mode"] != "none":
+            raise ControlError("桌面尚未切换为直连。")
+        session_environment("")
+        (subscription.directory() / BACKUP).unlink(missing_ok=True)
+    return "系统代理已关闭，使用原始网络。"
 
 
-def sync_port():
-    saved = backup()
-    if not saved:
-        return
-    applied = saved["applied"]
-    desired = target()
-    if applied == desired:
-        return
-    desktop = Desktop()
-    current = desktop.read(applied)
-    if current["mode"] != applied["mode"]:
-        return
-    owned = still_owned(saved, current)
-    changes = {key: desired[key] for key in owned if key.endswith("/port") and applied[key] != desired[key]}
-    if changes:
-        desktop.apply(changes)
-    # A previous start may have applied the new port before saving the record.
-    for key in desired:
-        if key.endswith("/port") and (key in changes or current[key] == desired[key]):
-            applied[key] = desired[key]
-    subscription.write_private(BACKUP, saved)
+def watch():
+    # This process lives with the proxy unit, including while the desktop window is hidden.
+    refresh = True
+    last_error = None
+    pending_uplink = None
+    pending_ticks = 0
+
+    def check_uplink():
+        nonlocal pending_uplink, pending_ticks
+        recorded = subscription.saved_uplink()
+        if not recorded:
+            pending_uplink = None
+            pending_ticks = 0
+            return
+        live = subscription.current_uplink()
+        if live == recorded:
+            pending_uplink = None
+            pending_ticks = 0
+            return
+        if live == pending_uplink:
+            pending_ticks += 1
+        else:
+            pending_uplink = live
+            pending_ticks = 1
+        if pending_ticks >= 2:
+            subscription.reconcile_uplink()
+            pending_uplink = None
+            pending_ticks = 0
+
+    def reconcile():
+        nonlocal refresh, last_error
+        try:
+            check_uplink()
+        except (ControlError, OSError, ValueError) as err:
+            message = str(err)
+            if message != last_error:
+                print(f"出口网卡同步失败：{message}", file=sys.stderr, flush=True)
+            last_error = message
+        try:
+            if claim(refresh_environment=refresh):
+                refresh = False
+            last_error = None
+        except (ControlError, OSError, ValueError, GLib.Error) as err:
+            message = str(err)
+            if message != last_error:
+                print(f"系统代理同步失败：{message}", file=sys.stderr, flush=True)
+            last_error = message
+            refresh = True
+        return GLib.SOURCE_CONTINUE
+
+    reconcile()
+    GLib.timeout_add_seconds(2, reconcile)
+    GLib.MainLoop().run()
 
 
-def restore():
-    saved = backup()
-    if not saved:
-        return "系统代理由桌面管理。"
-    desktop = Desktop()
-    owned = still_owned(saved,desktop.read(saved["applied"]))
-    desktop.apply(owned)
-    if desktop.read(owned, user=True) != owned:
-        raise ControlError("系统代理尚未恢复，请重试。")
-    message = ("已恢复接管前的系统代理设置。" if len(owned) == len(saved["applied"])
-               else "已恢复仍由 ai-route 管理的设置，并保留桌面的其他修改。")
-    (subscription.directory()/BACKUP).unlink(missing_ok=True)
-    return message
+if __name__ == "__main__":
+    watch()

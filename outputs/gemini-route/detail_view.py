@@ -30,12 +30,12 @@ class ClaudeDetailPage(Gtk.Box):
         self.snapshot = None
         self.scope = "route"
         title_bar = Gtk.Box(spacing=16)
-        title_bar.pack_start(text("claude 环境检测","route-page-title"), True,True,0)
+        title_bar.pack_start(text("Claude 环境检测","route-page-title"), True,True,0)
         self.pack_start(title_bar,False,False,0)
         switcher = styled(Gtk.Box(spacing=3), "route-targets")
         self.buttons = {}
         first = None
-        for key, name in (("route","所选线路"),("desktop","桌面网络对照"),("browser","本机浏览器")):
+        for key, name in (("route","线路出口"),("desktop","桌面网络对照"),("browser","本机浏览器")):
             button = Gtk.RadioButton.new_with_label_from_widget(first,name)
             first = first or button
             button.set_mode(False)
@@ -43,7 +43,16 @@ class ClaudeDetailPage(Gtk.Box):
             switcher.pack_start(button,False,False,0)
             self.buttons[key] = button
         switcher.set_halign(Gtk.Align.START)
-        self.pack_start(switcher,False,False,0)
+        scope_bar = Gtk.Box(spacing=10)
+        scope_bar.pack_start(switcher,False,False,0)
+        self.route_name = text("", "route-muted")
+        self.route_name.set_xalign(1)
+        self.route_name.set_line_wrap(False)
+        self.route_name.set_ellipsize(Pango.EllipsizeMode.END)
+        self.route_name.set_width_chars(4)
+        self.route_name.set_no_show_all(True)
+        scope_bar.pack_start(self.route_name,True,True,0)
+        self.pack_start(scope_bar,False,False,0)
         self.warning = text("","route-warning")
         self.warning.set_no_show_all(True)
         self.pack_start(self.warning,False,False,0)
@@ -86,25 +95,25 @@ class ClaudeDetailPage(Gtk.Box):
             GLib.source_remove(self._layout_source)
             self._layout_source = 0
 
-    def update_results(self,node,report):
+    def update_results(self,node,report,empty_text="暂无检测记录"):
         data = report.get("claude_checks") or {}
         records = {key:record or {} for key,record in (
             ("trace",data.get("routes",{}).get(node)),
             ("route",data.get("route_pages",{}).get(node)),
             ("desktop",data.get("browser_network")),
             ("browser",data.get("browser")))}
-        snapshot = (node,records,data.get("issue"))
+        snapshot = (node,records,data.get("issue"),empty_text)
         if snapshot == self.snapshot:
             return
         same = self.node==node
         self.node, self.data, self.snapshot = node, records, snapshot
+        self.empty_text = empty_text
         issue = data.get("issue") or ""
         self.warning.set_text(issue)
         self.warning.set_visible(bool(issue))
-        if not same and self.scope != "route":
-            self.buttons["route"].set_active(True)
-        else:
-            self.render(same)
+        self.route_name.set_text(node or "")
+        self.route_name.set_tooltip_text(node)
+        self.render(same)
 
     def render(self,preserve):
         if not self.data:
@@ -114,7 +123,13 @@ class ClaudeDetailPage(Gtk.Box):
         self.pair = None
         for child in self.body.get_children():
             child.destroy()
+        self.route_name.set_visible(self.scope == "route" and bool(self.node))
         record=self.data[self.scope]
+        if not record and not (self.scope == "route" and self.data["trace"]):
+            self.body.pack_start(text(self.empty_text, "route-muted"), False, False, 0)
+            self.body.show_all()
+            adj.set_value(0)
+            return
         fields={item['label']:item['value'] for item in record.get("items",[]) if 'label' in item and 'value' in item}
         metrics=Gtk.Box(spacing=10,homogeneous=True)
         self.body.pack_start(metrics,False,False,0)
@@ -149,30 +164,31 @@ class ClaudeDetailPage(Gtk.Box):
             self.layout_pair(self,self.get_allocation())
             self.body.pack_start(self.pair,False,False,0)
             self.section("线路出口", self.data['trace'], set(), self.pair)
-            self.section("出口属性",record,fields.keys()-identity,self.pair,with_note=False)
+            self.section("出口属性",record,fields.keys()-identity,self.pair)
             excluded |= identity
         title={'route':'网络属性','desktop':'桌面默认网络','browser':'浏览器环境分项'}[self.scope]
         if self.scope != "route" or fields.keys()-excluded:
-            self.section(title,record,excluded,self.body)
+            self.section(title,record,excluded,self.body,show_summary=self.scope != "route")
         self.body.show_all()
         if offset:
             GLib.idle_add(lambda: adj.set_value(offset) or False)
         else:
             adj.set_value(0)
 
-    def section(self, name, record, skip, parent, with_note=True):
+    def section(self, name, record, skip, parent, show_summary=True):
         card=styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL),"route-card")
         card.set_valign(Gtk.Align.START)
         parent.pack_start(card,parent is self.pair,True,0)
         head=styled(Gtk.Box(spacing=10),"route-section-head")
-        head.pack_start(text(name,"route-title"),True,True,0)
+        title = text(name,"route-title")
+        if record.get("note"):
+            title.set_tooltip_text(record["note"])
+        head.pack_start(title,True,True,0)
         labels={'ok':'已取得结果','partial':'部分完成','unavailable':'暂不可用','rate-limited':'暂时限流'}
-        head.pack_end(text(' · '.join(v for v in (labels.get(record.get("status"),""),stamp(record)) if v),"route-kicker"),False,False,0)
+        state = labels.get(record.get("status"), "") if record else "待检测"
+        head.pack_end(text(' · '.join(v for v in (state,stamp(record)) if v),"route-kicker"),False,False,0)
         card.pack_start(head,False,False,0)
-        if not record:
-            card.pack_start(text("暂无该项记录，可点右上角「重新检测」获取。","route-note"), False,False,0)
-            return
-        if record.get("status")!="ok" and record.get("summary"):
+        if show_summary and record.get("status")!="ok" and record.get("summary"):
             card.pack_start(text(record["summary"],"route-note"),False,False,0)
         rows=[r for r in record.get("items",[]) if r.get('label') and r['label'] not in skip]
         column=Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
@@ -187,5 +203,3 @@ class ClaudeDetailPage(Gtk.Box):
             line.pack_start(cap,False,False,0);line.pack_start(val,True,True,0)
             card.pack_start(line,False,False,0)
             if i+1<len(rows):card.pack_start(Gtk.Separator(),False,False,0)
-        if with_note and record.get('note'):
-            card.pack_start(text(record['note'],'route-note'),False,False,0)

@@ -240,7 +240,7 @@ class ManagementView:
         add.pack_start(self.name, False, False, 0)
         form = Gtk.Box(spacing=8)
         form.pack_start(self.link, True, True, 0)
-        self.add = button("添加并检测", self.submit, primary=True)
+        self.add = button("添加订阅", self.submit, primary=True)
         self.link.connect("changed", lambda *_: self.sync_actions())
         self.link.connect("activate", self.submit)
         form.pack_start(self.add, False, False, 0)
@@ -270,7 +270,7 @@ class ManagementView:
         self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         group.pack_start(self.rows, False, False, 0)
         body.pack_start(group, False, False, 0)
-        self.feedback = text("", "route-muted")
+        self.feedback = feedback_label()
         body.pack_start(self.feedback, False, False, 0)
         self.count = 0
         self.sync_actions()
@@ -306,9 +306,6 @@ class ManagementView:
         desktop.pack_start(text("系统代理与分流", "route-title"), False, False, 0)
         self.desktop_status = text("", "route-muted")
         desktop.pack_start(self.desktop_status, False, False, 0)
-        self.desktop_action = button("设为系统代理", lambda *_:desktop_action(self.desktop_command))
-        self.desktop_action.set_halign(Gtk.Align.START)
-        desktop.pack_start(self.desktop_action, False, False, 0)
         desktop.pack_start(Gtk.Separator(), False, False, 0)
         controls = Gtk.Box(spacing=10)
         controls.pack_start(text("非大陆流量跟随"), False, False, 0)
@@ -316,10 +313,10 @@ class ManagementView:
         for key,label in (("openai","GPT / Codex"),("claude","Claude"),("gemini","Gemini")):
             self.follow.append(key,label)
         self.follow.get_accessible().set_name("非大陆流量跟随的 AI 线路")
+        self.follow.set_tooltip_text("大陆和局域网直连，其他普通流量跟随所选服务的线路。")
         self.follow_handler = self.follow.connect("changed", lambda w:desktop_action("follow",w.get_active_id()))
         controls.pack_start(self.follow, False, False, 0)
         desktop.pack_start(controls, False, False, 0)
-        self.desktop_command = "on"
         self.desktop_busy = False
         self.desktop_feedback = feedback_label()
         desktop.pack_start(self.desktop_feedback, False, False, 0)
@@ -353,7 +350,9 @@ class ManagementView:
         for widget in (self.core_compare, self.core_use, self.core_restore):
             actions.pack_start(widget, False, False, 0)
         core.pack_start(actions, False, False, 0)
-        core.pack_start(text("切换内核时，正在使用的连接需要重连。", "route-kicker"), False, False, 0)
+        self.reconnect_notice = text("切换内核会断开当前连接。", "route-kicker")
+        self.reconnect_notice.set_no_show_all(True)
+        core.pack_start(self.reconnect_notice, False, False, 0)
         self.core_result = feedback_label()
         self.core_result.set_selectable(True)
         for selector in (self.core_preset, self.core_node):
@@ -496,7 +495,7 @@ class ManagementView:
             row.pack_start(remove, False, False, 0)
             self.rows.pack_start(row, False, False, 0)
         if not records:
-            self.rows.pack_start(text("还没有独立订阅。添加第一份后即可在此管理节点来源。", "route-muted"), False, False, 0)
+            self.rows.pack_start(text("暂无订阅", "route-muted"), False, False, 0)
         self.rows.show_all()
         self.sync_actions()
 
