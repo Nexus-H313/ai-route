@@ -66,6 +66,7 @@ class FerryMainWindow(QMainWindow):
         self.active_nav = "home"
         self.retest_busy = False
         self.update_busy = False
+        self.available_update = None
         self.pending_target = None
         self.submitting_scans = set()
 
@@ -225,8 +226,13 @@ class FerryMainWindow(QMainWindow):
         self.update_timer.setSingleShot(True)
         self.update_timer.setInterval(8000)
         self.update_timer.timeout.connect(self._auto_check_updates)
-        if platform_ops.IS_WINDOWS and win_updater.should_auto_check():
-            self.update_timer.start()
+        self.update_poll_timer = QTimer(self)
+        self.update_poll_timer.setInterval(1800 * 1000)
+        self.update_poll_timer.timeout.connect(self._auto_check_updates)
+        if platform_ops.IS_WINDOWS:
+            if win_updater.should_auto_check():
+                self.update_timer.start()
+            self.update_poll_timer.start()
 
     def _setup_tray(self):
         self.tray = None
@@ -240,10 +246,14 @@ class FerryMainWindow(QMainWindow):
         open_act.triggered.connect(self.present_window)
         self.tray_power_act = QAction("启动代理", self)
         self.tray_power_act.triggered.connect(self.toggle_power)
+        self.tray_update_act = QAction("", self)
+        self.tray_update_act.setVisible(False)
+        self.tray_update_act.triggered.connect(self._tray_open_update)
         quit_act = QAction("退出 Ferry", self)
         quit_act.triggered.connect(self.quit_ferry)
         menu.addAction(open_act)
         menu.addAction(self.tray_power_act)
+        menu.addAction(self.tray_update_act)
         menu.addSeparator()
         menu.addAction(quit_act)
         tray.setContextMenu(menu)
@@ -262,12 +272,19 @@ class FerryMainWindow(QMainWindow):
         self.activateWindow()
         self.refresh_all()
 
+    def _tray_open_update(self):
+        self.present_window()
+        self.navigate("settings")
+        if self.available_update:
+            self.open_update_dialog(allow_skip=True)
+
     def _refresh_icons(self):
         pal = qt_theme.palette(self.theme_mode)
+        has_update = bool(self.available_update)
         for key, glyph in self.nav_glyphs.items():
             btn = self.nav_buttons[key]
             color = pal["sel_ink"] if btn.isChecked() else pal["ink"]
-            btn.setIcon(glyph_icon(glyph, color, 18))
+            btn.setIcon(glyph_icon(glyph, color, 18, badge=(key == "settings" and has_update)))
         self.power_btn.setIcon(glyph_icon("power", pal["blue"], 15))
         self.back_btn.setIcon(glyph_icon("back", pal["blue"], 15))
         self.check_btn.setIcon(glyph_icon("play", "#ffffff", 13))
@@ -505,6 +522,29 @@ class FerryMainWindow(QMainWindow):
 
         self.bridge.run(run, done)
 
+    def _sync_update_badge(self):
+        info = self.available_update
+        self._refresh_icons()
+        if info:
+            self.settings_page.set_update_state(f"发现新版本 v{info['latest']}", busy=False, has_update=True)
+            if self.tray is not None and hasattr(self, "tray_update_act"):
+                self.tray_update_act.setText(f"● 发现新版本 v{info['latest']}")
+                self.tray_update_act.setVisible(True)
+        else:
+            if self.tray is not None and hasattr(self, "tray_update_act"):
+                self.tray_update_act.setVisible(False)
+
+    def open_update_dialog(self, info=None, allow_skip=True):
+        target = info or self.available_update
+        if not target:
+            return
+        dlg = UpdateDialog(self, target, allow_skip=allow_skip)
+        dlg.exec()
+        if win_updater.skipped_version() == target.get("latest"):
+            self.available_update = None
+            self.settings_page.set_update_state("", busy=False, has_update=False)
+            self._sync_update_badge()
+
     def _auto_check_updates(self):
         if platform_ops.IS_WINDOWS and win_updater.should_auto_check():
             self.check_updates(manual=False)
@@ -523,19 +563,22 @@ class FerryMainWindow(QMainWindow):
             self.update_busy = False
             if not ok:
                 if manual:
-                    self.settings_page.set_update_state("检查失败", busy=False)
+                    self.settings_page.set_update_state("检查失败", busy=False, has_update=False)
                     QMessageBox.warning(self, "检查更新失败", str(value) or "暂时无法连接 GitHub，请稍后重试。")
                 return
             info = value
             if not info.get("has_update"):
+                self.available_update = None
+                self._sync_update_badge()
                 if manual:
-                    self.settings_page.set_update_state(f"已是最新（v{info['current']}）", busy=False)
+                    self.settings_page.set_update_state(f"已是最新（v{info['current']}）", busy=False, has_update=False)
                 return
             if not manual and win_updater.skipped_version() == info["latest"]:
                 return
-            self.settings_page.set_update_state(f"发现新版本 v{info['latest']}", busy=False)
-            dlg = UpdateDialog(self, info, allow_skip=not manual)
-            dlg.exec()
+            self.available_update = info
+            self._sync_update_badge()
+            if manual:
+                self.open_update_dialog(info, allow_skip=False)
 
         self.bridge.run(run, done)
 
@@ -544,6 +587,7 @@ class FerryMainWindow(QMainWindow):
         self.quit_requested = True
         self.timer.stop()
         self.update_timer.stop()
+        self.update_poll_timer.stop()
         if self.tray is not None:
             self.tray.hide()
         if platform_ops.IS_WINDOWS:
@@ -556,6 +600,7 @@ class FerryMainWindow(QMainWindow):
         self.quit_requested = True
         self.timer.stop()
         self.update_timer.stop()
+        self.update_poll_timer.stop()
         if platform_ops.IS_WINDOWS:
             try:
                 import win_proxy

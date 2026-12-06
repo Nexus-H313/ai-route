@@ -396,6 +396,11 @@ class QtGuiSmokeTest(unittest.TestCase):
                     hdr = table.horizontalHeader()
                     for col in range(table.columnCount()):
                         self.assertNotEqual(hdr.sectionResizeMode(col), QHeaderView.ResizeMode.ResizeToContents)
+                # Update badge state should update sidebar/settings without popping modal dialog.
+                win.available_update = {"current": "0.4.4", "latest": "0.4.5", "has_update": True}
+                win._sync_update_badge()
+                if win.settings_page.update_btn is not None:
+                    self.assertEqual(win.settings_page.update_btn.text(), "立即更新")
                 # Session ending must release Windows proxy without raising.
                 with patch.object(qt_app.platform_ops, "IS_WINDOWS", True), \
                         patch.object(win_proxy, "direct") as mock_direct, \

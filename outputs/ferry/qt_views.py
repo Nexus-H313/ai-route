@@ -1759,6 +1759,7 @@ class SettingsPage(QWidget):
             upd_lay.setContentsMargins(0, 0, 0, 0)
             upd_lay.setSpacing(8)
             self.update_status_lbl = make_label("", "kicker", wrap=False)
+            self.update_status_lbl.setTextFormat(Qt.TextFormat.RichText)
             self.update_btn = QPushButton("检查更新")
             self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self.update_btn.clicked.connect(self._check_updates)
@@ -1859,15 +1860,30 @@ class SettingsPage(QWidget):
                 pass
 
     def _check_updates(self):
-        if hasattr(self.owner, "check_updates"):
+        if getattr(self.owner, "available_update", None) and hasattr(self.owner, "open_update_dialog"):
+            self.owner.open_update_dialog(allow_skip=True)
+        elif hasattr(self.owner, "check_updates"):
             self.owner.check_updates(manual=True)
 
-    def set_update_state(self, text="", busy=False):
+    def set_update_state(self, text="", busy=False, has_update=False):
         if self.update_status_lbl is not None:
-            self.update_status_lbl.setText(text)
+            if has_update and text:
+                self.update_status_lbl.setText(
+                    f"<span style='color:#e53935;font-size:11px;'>●</span>&nbsp;{html.escape(text)}"
+                )
+            else:
+                self.update_status_lbl.setText(html.escape(text) if text else "")
         if self.update_btn is not None:
             self.update_btn.setEnabled(not busy)
-            self.update_btn.setText("正在检查…" if busy else "检查更新")
+            if busy:
+                self.update_btn.setText("正在检查…")
+                set_prop(self.update_btn, "role", "")
+            elif has_update:
+                self.update_btn.setText("立即更新")
+                set_prop(self.update_btn, "role", "primary")
+            else:
+                self.update_btn.setText("检查更新")
+                set_prop(self.update_btn, "role", "")
 
     def _show_rules(self):
         dlg = QDialog(self)

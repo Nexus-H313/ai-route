@@ -101,7 +101,7 @@ def brand_icon(preset_title, size=24):
     return QIcon(pix) if not pix.isNull() else QIcon()
 
 
-def glyph_pixmap(name, color, size=18):
+def glyph_pixmap(name, color, size=18, badge=False):
     """Render crisp HiDPI monochrome vector icons matching Linux GTK symbolic glyphs."""
     dpr = 2
     pix = QPixmap(size * dpr, size * dpr)
@@ -219,13 +219,22 @@ def glyph_pixmap(name, color, size=18):
         path.closeSubpath()
         p.drawPath(path)
 
+    if badge:
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(Qt.GlobalColor.transparent)
+        p.drawEllipse(QPointF(19.2, 4.8), 4.6, 4.6)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        p.setBrush(QColor("#e53935"))
+        p.drawEllipse(QPointF(19.2, 4.8), 3.3, 3.3)
+
     p.end()
     pix.setDevicePixelRatio(dpr)
     return pix
 
 
-def glyph_icon(name, color, size=18):
-    return QIcon(glyph_pixmap(name, color, size))
+def glyph_icon(name, color, size=18, badge=False):
+    return QIcon(glyph_pixmap(name, color, size, badge=badge))
 
 
 def make_label(text="", role=None, wrap=True):
