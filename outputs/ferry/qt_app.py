@@ -1,14 +1,14 @@
-"""PySide6 (Qt6) desktop window and system tray for Ferry (Windows & cross-platform)."""
+"""PySide6 (Qt6) desktop window and system tray for Ferry, faithful to Linux GTK design."""
 import sys
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
-    QFrame,
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -23,6 +23,7 @@ import platform_ops
 import power
 import qt_theme
 from qt_views import (
+    ClaudeDetailPage,
     ConnectionsPage,
     HomePage,
     ProxyPage,
@@ -31,7 +32,16 @@ from qt_views import (
     SourcesPage,
     StatsPage,
 )
-from qt_widgets import APP_NAME, SERVICE_NAMES, AsyncBridge, app_icon, brand_icon, make_label
+from qt_widgets import (
+    APP_NAME,
+    AsyncBridge,
+    app_icon,
+    app_pixmap,
+    brand_icon,
+    glyph_icon,
+    make_divider,
+    make_label,
+)
 import route_tool
 import storage
 import subscription
@@ -44,13 +54,17 @@ class FerryMainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
         self.resize(1120, 740)
-        self.setMinimumSize(720, 500)
+        self.setMinimumSize(680, 480)
 
         self.bridge = AsyncBridge(self)
         self.theme_mode = storage.preferences().get("theme", "system")
         self.power_state = "stopped"
         self.power_busy = False
         self.quit_requested = False
+        self.active_nav = "home"
+        self.retest_busy = False
+        self.pending_target = None
+        self.submitting_scans = set()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -58,22 +72,54 @@ class FerryMainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Header bar
+        # Header bar matching Linux GTK HeaderBar
         header = QWidget()
         header.setObjectName("FerryHeader")
-        header.setFixedHeight(54)
+        header.setFixedHeight(50)
         h_lay = QHBoxLayout(header)
-        h_lay.setContentsMargins(16, 0, 16, 0)
-        h_lay.setSpacing(10)
-        logo = make_label(APP_NAME, "brand")
-        h_lay.addWidget(logo)
+        h_lay.setContentsMargins(14, 0, 14, 0)
+        h_lay.setSpacing(8)
+
+        self.brand_box = QWidget()
+        b_lay = QHBoxLayout(self.brand_box)
+        b_lay.setContentsMargins(0, 0, 0, 0)
+        b_lay.setSpacing(8)
+        logo_img = QLabel()
+        logo_img.setPixmap(app_pixmap(30))
+        logo_img.setFixedSize(30, 30)
+        b_lay.addWidget(logo_img)
+        b_lay.addWidget(make_label(APP_NAME, "brand", wrap=False))
+        h_lay.addWidget(self.brand_box)
+
+        self.back_btn = QPushButton("返回线路列表")
+        self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_btn.setToolTip("返回线路列表（Esc）")
+        self.back_btn.clicked.connect(self.back_from_detail)
+        self.back_btn.setVisible(False)
+        h_lay.addWidget(self.back_btn)
+
         h_lay.addStretch()
+
         self.check_btn = QPushButton("开始检测")
         self.check_btn.setProperty("role", "primary")
+        self.check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_btn.setIconSize(QSize(14, 14))
         self.check_btn.clicked.connect(self.start_check)
-        self.power_btn = QPushButton("启动代理")
-        self.power_btn.clicked.connect(self.toggle_power)
+        self.check_btn.setVisible(False)
         h_lay.addWidget(self.check_btn)
+
+        self.retest_btn = QPushButton("重新检测")
+        self.retest_btn.setProperty("role", "primary")
+        self.retest_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.retest_btn.setIconSize(QSize(14, 14))
+        self.retest_btn.clicked.connect(self.retest_claude_detail)
+        self.retest_btn.setVisible(False)
+        h_lay.addWidget(self.retest_btn)
+
+        self.power_btn = QPushButton("启动代理")
+        self.power_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.power_btn.setIconSize(QSize(15, 15))
+        self.power_btn.clicked.connect(self.toggle_power)
         h_lay.addWidget(self.power_btn)
         root.addWidget(header)
 
@@ -82,44 +128,60 @@ class FerryMainWindow(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        sidebar = QWidget()
-        sidebar.setObjectName("FerrySidebar")
-        sidebar.setFixedWidth(188)
-        s_lay = QVBoxLayout(sidebar)
-        s_lay.setContentsMargins(10, 12, 10, 12)
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName("FerrySidebar")
+        self.sidebar.setFixedWidth(176)
+        s_lay = QVBoxLayout(self.sidebar)
+        s_lay.setContentsMargins(12, 14, 12, 12)
         s_lay.setSpacing(4)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_buttons = {}
+        self.nav_glyphs = {}
 
-        def add_nav(key, text, icon=None):
-            btn = QPushButton(text)
+        def add_section(name):
+            cap = make_label(name, "navCaption", wrap=False)
+            cap.setContentsMargins(6, 10, 4, 4)
+            s_lay.addWidget(cap)
+
+        def add_nav(key, text, glyph=None, icon=None, icon_size=18):
+            btn = QPushButton("  " + text)
             btn.setProperty("role", "nav")
             btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setIconSize(QSize(icon_size, icon_size))
             if icon is not None:
                 btn.setIcon(icon)
+            if glyph is not None:
+                self.nav_glyphs[key] = glyph
             btn.clicked.connect(lambda _=False, k=key: self.navigate(k))
             self.nav_group.addButton(btn)
             self.nav_buttons[key] = btn
             s_lay.addWidget(btn)
 
-        add_nav("home", "首页")
-        s_lay.addWidget(self._divider())
+        add_nav("home", "首页", glyph="home", icon_size=18)
+        add_section("AI 服务")
         for key, spec in PRESETS.items():
-            add_nav(f"service:{key}", SERVICE_NAMES[key], brand_icon(spec.title, 20))
-        s_lay.addWidget(self._divider())
-        add_nav("sources", "订阅管理")
-        add_nav("proxy", "本地代理")
-        add_nav("connections", "最近连接")
-        add_nav("stats", "订阅统计")
+            add_nav(f"service:{key}", spec.title, icon=brand_icon(spec.title, 25), icon_size=25)
+        s_lay.addSpacing(8)
+        s_lay.addWidget(make_divider("sidebarDivider"))
+        add_section("工作区")
+        add_nav("sources", "订阅管理", glyph="sources", icon_size=18)
+        add_nav("stats", "订阅统计", glyph="stats", icon_size=18)
+        add_nav("proxy", "本地代理", glyph="proxy", icon_size=18)
+        add_nav("connections", "最近连接", glyph="connections", icon_size=18)
+        add_nav("settings", "设置", glyph="settings", icon_size=18)
         s_lay.addStretch()
-        add_nav("settings", "设置")
-        body.addWidget(sidebar)
+        self.rail_mode = make_label("尚未添加订阅", "kicker", wrap=False)
+        self.rail_mode.setContentsMargins(6, 4, 4, 2)
+        s_lay.addWidget(self.rail_mode)
+        body.addWidget(self.sidebar)
 
         self.stack = QStackedWidget()
         self.home_page = HomePage(self)
         self.service_page = ServicePage(self)
+        self.detail_page = ClaudeDetailPage(self)
         self.sources_page = SourcesPage(self)
         self.proxy_page = ProxyPage(self)
         self.connections_page = ConnectionsPage(self)
@@ -129,6 +191,7 @@ class FerryMainWindow(QMainWindow):
         self.pages = {
             "home": self.home_page,
             "service": self.service_page,
+            "details": self.detail_page,
             "sources": self.sources_page,
             "proxy": self.proxy_page,
             "connections": self.connections_page,
@@ -154,12 +217,6 @@ class FerryMainWindow(QMainWindow):
             self.change_power(True)
         else:
             self.refresh_all()
-
-    def _divider(self):
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFixedHeight(1)
-        return line
 
     def _setup_tray(self):
         self.tray = None
@@ -194,26 +251,105 @@ class FerryMainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _refresh_icons(self):
+        pal = qt_theme.palette(self.theme_mode)
+        for key, glyph in self.nav_glyphs.items():
+            btn = self.nav_buttons[key]
+            color = pal["sel_ink"] if btn.isChecked() else pal["ink"]
+            btn.setIcon(glyph_icon(glyph, color, 18))
+        self.power_btn.setIcon(glyph_icon("power", pal["blue"], 15))
+        self.back_btn.setIcon(glyph_icon("back", pal["blue"], 15))
+        self.check_btn.setIcon(glyph_icon("play", "#ffffff", 13))
+        self.retest_btn.setIcon(glyph_icon("refresh", "#ffffff", 14))
+
     def apply_theme(self, mode):
         self.theme_mode = mode
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(qt_theme.stylesheet(mode))
+        self._refresh_icons()
+        self.service_page.apply_theme(mode)
+        self.proxy_page.apply_theme(mode)
+        self.stats_page.apply_theme(mode)
+        self.settings_page.apply_theme(mode)
+
+    def _set_header_mode(self, page_kind):
+        is_detail = page_kind == "details"
+        is_service = page_kind == "service"
+        self.brand_box.setVisible(not is_detail)
+        self.back_btn.setVisible(is_detail)
+        self.check_btn.setVisible(is_service)
+        self.retest_btn.setVisible(is_detail)
 
     def navigate(self, target):
+        self.active_nav = target
         if target.startswith("service:"):
             preset = target.split(":", 1)[1]
             self.nav_buttons[target].setChecked(True)
+            self.pending_target = preset
+            self._sync_pending_target()
             self.service_page.set_preset(preset)
             self.stack.setCurrentWidget(self.service_page)
+            self._set_header_mode("service")
         else:
             if target in self.nav_buttons:
                 self.nav_buttons[target].setChecked(True)
             self.stack.setCurrentWidget(self.pages[target])
+            self._set_header_mode(target)
+        self._refresh_icons()
         self.refresh_all()
+
+    def _sync_pending_target(self):
+        if self.pending_target is None:
+            return
+        try:
+            storage.select_preset(self.pending_target, wait=False)
+        except BlockingIOError:
+            return
+        except (OSError, ValueError):
+            pass
+        self.pending_target = None
 
     def open_service(self, preset):
         self.navigate(f"service:{preset}")
+
+    def open_claude_detail(self, node=None):
+        self.detail_page.node = node
+        self.detail_page.scope_seg.set_value("route")
+        self.detail_page.scope = "route"
+        self.stack.setCurrentWidget(self.detail_page)
+        self._set_header_mode("details")
+        self.detail_page.refresh(node)
+
+    def back_from_detail(self):
+        self.navigate("service:claude")
+
+    def retest_claude_detail(self):
+        if self.retest_busy:
+            return
+        self.retest_busy = True
+        self.retest_btn.setEnabled(False)
+        self.retest_btn.setText("正在提交…")
+        node = self.detail_page.node
+
+        def run():
+            route_tool.request_claude_checks(node)
+
+        def done(ok, err):
+            self.retest_busy = False
+            self.retest_btn.setText("重新检测")
+            self.retest_btn.setEnabled(True)
+            if not ok:
+                QMessageBox.warning(self, "环境检测未提交", str(err))
+            self.refresh_all()
+
+        self.bridge.run(run, done)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.stack.currentWidget() is self.detail_page:
+            self.back_from_detail()
+            return
+        super().keyPressEvent(event)
 
     def apply_setting(self, key, value):
         try:
@@ -234,18 +370,50 @@ class FerryMainWindow(QMainWindow):
             self.navigate("sources")
             return
         preset = self.service_page.preset if self.stack.currentWidget() is self.service_page else storage.get_preset()
-        self.check_btn.setEnabled(False)
+        if preset in self.submitting_scans:
+            return
+        self.submitting_scans.add(preset)
+        self._render_check_button()
 
         def run():
+            if storage.get_preset() != preset:
+                try:
+                    storage.select_preset(preset, wait=True)
+                except (OSError, ValueError):
+                    pass
             route_tool.request_full(preset)
 
         def done(ok, err):
-            self.check_btn.setEnabled(True)
+            self.submitting_scans.discard(preset)
             if not ok:
                 QMessageBox.warning(self, "未能开始检测", str(err))
             self.refresh_all()
 
         self.bridge.run(run, done)
+
+    def _render_check_button(self):
+        preset = self.service_page.preset if self.stack.currentWidget() is self.service_page else storage.get_preset()
+        job = storage.progress()
+        job_preset = job.get("preset", "gemini") if job else None
+        running = bool(job) and job_preset == preset
+        full_scan = running and job.get("full_scan", job.get("phase") == "全量检测")
+        pending = route_tool.request_pending(preset)
+        submitting = preset in self.submitting_scans
+        if submitting:
+            text = "正在提交…"
+        elif pending:
+            text = "全检已排队"
+        elif full_scan:
+            text = "全检进行中"
+        else:
+            text = "开始全检" if job else "开始检测"
+        self.check_btn.setText(text)
+        can_run = (
+            not subscription.stopped()
+            and bool(power.managed_unit())
+            and not (pending or submitting or full_scan)
+        )
+        self.check_btn.setEnabled(can_run)
 
     def _render_power(self):
         labels = {
@@ -293,12 +461,18 @@ class FerryMainWindow(QMainWindow):
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.Icon.Critical)
                 box.setWindowTitle("代理启动未完成" if start else "代理停止未完成")
-                box.setText(str(err) if isinstance(err, RuntimeError) else "请检查后台代理状态并重试。")
+                detail = str(err).strip() if err else ""
+                box.setText(detail or "请检查后台代理状态并重试。")
                 retry = box.addButton("重试", QMessageBox.ButtonRole.AcceptRole)
-                box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
+                box.addButton("强制退出" if self.quit_requested else "关闭", QMessageBox.ButtonRole.RejectRole)
                 box.exec()
                 if box.clickedButton() is retry:
                     self.change_power(start)
+                elif self.quit_requested:
+                    if platform_ops.IS_WINDOWS:
+                        import win_supervisor
+                        win_supervisor.get_supervisor().shutdown()
+                    QApplication.quit()
                 else:
                     self.quit_requested = False
                 return
@@ -342,16 +516,23 @@ class FerryMainWindow(QMainWindow):
         event.accept()
 
     def refresh_all(self):
+        self._sync_pending_target()
         if not self.power_busy:
             unit = power.managed_unit()
             self.power_state = power.runtime_state(unit) if unit else "stopped"
             self._render_power()
-        self.check_btn.setEnabled(not subscription.stopped() and bool(power.managed_unit()))
+        self.rail_mode.setText(
+            "独立订阅" if subscription.enabled()
+            else ("Clash 兼容模式" if route_tool.control.verge_configured() else "尚未添加订阅")
+        )
+        self._render_check_button()
         current = self.stack.currentWidget()
         if current is self.home_page:
             self.home_page.refresh(self.theme_mode)
         elif current is self.service_page:
             self.service_page.refresh()
+        elif current is self.detail_page:
+            self.detail_page.refresh()
         elif current is self.sources_page:
             self.sources_page.refresh()
         elif current is self.proxy_page:
@@ -392,6 +573,7 @@ def show(argv=None):
         server.newConnection.connect(_on_peer)
         app.aboutToQuit.connect(server.close)
     win.show()
+    win.present_window()
     return app.exec()
 
 

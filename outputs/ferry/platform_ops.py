@@ -6,11 +6,14 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -96,13 +99,19 @@ def lock_file(path, *, wait=True):
             handle.write(b"\0")
             handle.flush()
         handle.seek(0)
-        mode = msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK
-        try:
-            msvcrt.locking(handle.fileno(), mode, 1)
-        except OSError as err:
-            if not wait:
+        if wait:
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as err:
                 raise BlockingIOError from err
-            raise
         try:
             yield handle
         finally:
@@ -113,8 +122,22 @@ def lock_file(path, *, wait=True):
                 pass
 
 
-_VIRTUAL_HINT = ("wintun", "sing-tun", "mihomo", "clash", "flclash", "tailscale",
-                 "wireguard", "zerotier", "vethernet", "wsl", "hyper-v", "vmware", "virtualbox")
+_VIRTUAL_HINT = ("wintun", "sing-tun", "sing-box", "mihomo", "clash", "flclash", "meta",
+                 "tunnel", "utun", "tap-", "tailscale", "wireguard", "zerotier",
+                 "vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "nekobox",
+                 "openvpn", "openconnect", "loopback")
+_FAKE_IP_V4 = ipaddress.IPv4Network("198.18.0.0/15")
+_FAKE_IP_V6 = (ipaddress.IPv6Network("fc00::/7"), ipaddress.IPv6Network("2001:2::/48"))
+
+
+def _is_virtual_ip(raw_ip):
+    try:
+        addr = ipaddress.ip_address(str(raw_ip).split("%", 1)[0])
+    except ValueError:
+        return False
+    if addr.version == 4:
+        return addr in _FAKE_IP_V4
+    return any(addr in net for net in _FAKE_IP_V6)
 
 
 def parse_win_uplink_json(raw):
@@ -135,7 +158,8 @@ def parse_win_uplink_json(raw):
         if not alias:
             continue
         lowered = (alias + " " + desc).lower()
-        virtual = any(hint in lowered for hint in _VIRTUAL_HINT)
+        nexthop = str(item.get("NextHop") or "").strip()
+        virtual = any(hint in lowered for hint in _VIRTUAL_HINT) or _is_virtual_ip(nexthop)
         try:
             metric = int(item.get("Metric", 9999))
         except (TypeError, ValueError):
@@ -152,10 +176,12 @@ def parse_win_uplink_json(raw):
                 continue
             if addr.is_loopback or addr.is_link_local:
                 continue
-            if addr.version == 4 and addr not in ipaddress.IPv4Network("198.18.0.0/15"):
+            if addr.version == 4 and addr not in _FAKE_IP_V4:
                 v4.append(str(addr))
-            elif addr.version == 6:
+            elif addr.version == 6 and not any(addr in net for net in _FAKE_IP_V6):
                 v6.append(str(addr))
+        if raw_dns and not (v4 or v6) and any(_is_virtual_ip(s) for s in raw_dns):
+            virtual = True
         candidates.append((virtual, family != 4, metric, alias, v4 or v6))
     if not candidates:
         return None, []
@@ -175,7 +201,7 @@ def win_uplink_and_dns():
         "if ($a -and $a.Status -eq 'Up') { "
         "$dns = (Get-DnsClientServerAddress -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue).ServerAddresses; "
         "$fam = if ($r.DestinationPrefix -eq '0.0.0.0/0') { 4 } else { 6 }; "
-        "[PSCustomObject]@{ Alias=$a.Name; Description=$a.InterfaceDescription; "
+        "[PSCustomObject]@{ Alias=$a.Name; Description=$a.InterfaceDescription; NextHop=$r.NextHop; "
         "Metric=([int]$r.RouteMetric + [int]$r.InterfaceMetric); "
         "Family=$fam; Dns=@($dns) } } }; "
         "$out | ConvertTo-Json -Compress -Depth 3"
@@ -188,6 +214,98 @@ def win_uplink_and_dns():
     except (OSError, subprocess.SubprocessError):
         return None, []
     return parse_win_uplink_json(raw)
+
+
+def _dns_query_udp(host, server, qtype, timeout=2.5):
+    tid = secrets.randbelow(65536)
+    labels = host.rstrip(".").encode("idna").split(b".")
+    if not labels or any(not part or len(part) > 63 for part in labels):
+        return []
+    qname = b"".join(bytes([len(part)]) + part for part in labels) + b"\x00"
+    packet = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", qtype, 1)
+    af = socket.AF_INET6 if ":" in server else socket.AF_INET
+    with socket.socket(af, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sock.sendto(packet, (server, 53))
+        data, _ = sock.recvfrom(4096)
+    if len(data) < 12:
+        return []
+    resp_id, _, qd, an, _, _ = struct.unpack("!HHHHHH", data[:12])
+    if resp_id != tid:
+        return []
+
+    def skip_name(buf, pos):
+        steps = 0
+        while pos < len(buf) and steps < 128:
+            length = buf[pos]
+            if length == 0:
+                return pos + 1
+            if (length & 0xC0) == 0xC0:
+                return pos + 2
+            pos += 1 + length
+            steps += 1
+        return len(buf)
+
+    off = 12
+    for _ in range(qd):
+        off = skip_name(data, off) + 4
+    ips = []
+    for _ in range(an):
+        if off >= len(data):
+            break
+        off = skip_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, _, _, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+        off += 10
+        rdata = data[off:off + rdlen]
+        off += rdlen
+        if rtype == 1 and rdlen == 4:
+            ips.append(socket.inet_ntoa(rdata))
+        elif rtype == 28 and rdlen == 16:
+            ips.append(socket.inet_ntop(socket.AF_INET6, rdata))
+    return ips
+
+
+def _usable_relay_ip(text):
+    try:
+        addr = ipaddress.ip_address(str(text).split("%", 1)[0])
+    except ValueError:
+        return None
+    if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local:
+        return None
+    if _is_virtual_ip(addr):
+        return None
+    return str(addr)
+
+
+def win_resolve_host(host, dns_servers=None, timeout=2.5):
+    """Resolve host via physical uplink DNS first to bypass Fake-IP TUN adapters."""
+    direct = _usable_relay_ip(host)
+    if direct:
+        return direct
+    servers = list(dns_servers or ())
+    if not servers:
+        _, servers = win_uplink_and_dns()
+    for server in servers:
+        for qtype in (1, 28):
+            try:
+                for candidate in _dns_query_udp(host, server, qtype, timeout=timeout):
+                    usable = _usable_relay_ip(candidate)
+                    if usable:
+                        return usable
+            except OSError:
+                continue
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        infos.sort(key=lambda item: item[0] != socket.AF_INET)
+        for info in infos:
+            usable = _usable_relay_ip(info[4][0])
+            if usable:
+                return usable
+    except OSError:
+        pass
+    raise socket.gaierror(f"unable to resolve physical IP for {host}")
 
 
 def win_local_apps(port, compat_port=7890):

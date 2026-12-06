@@ -58,6 +58,8 @@ def saved_port():
 
 def proxy_port():
     # An installed pre-upgrade core can still be serving its original port.
+    if platform_ops.IS_WINDOWS:
+        return saved_port() or DEFAULT_PORT
     return saved_port() or (LEGACY_PORT if enabled() else DEFAULT_PORT)
 
 
@@ -811,20 +813,25 @@ def profile_id(doc, engine):
     return "subscription-" + doc["id"] + ("-sing-box" if engine == "sing-box" else "")
 
 
-def resolve_relay(host, iface):
-    if not platform_ops.IS_WINDOWS:
-        # Ask the physical link first, even when the desktop has a Fake-IP TUN.
-        for flag, addr_cls in (("-4", ipaddress.IPv4Address), ("-6", ipaddress.IPv6Address)):
-            try:
-                answer = subprocess.check_output(["resolvectl", "--legend=no", flag, "-i", iface,
-                                                  "query", "--", host], timeout=4, stderr=subprocess.DEVNULL, text=True)
-                for field in answer.split():
-                    try:
-                        return str(addr_cls(field.split("%", 1)[0]))
-                    except ValueError:
-                        continue
-            except (OSError, subprocess.SubprocessError):
-                pass
+def resolve_relay(host, iface, dns_servers=None):
+    if platform_ops.IS_WINDOWS:
+        servers = dns_servers
+        if servers is None:
+            saved = saved_uplink()
+            servers = saved["dns"] if saved and saved.get("interface") == iface else None
+        return platform_ops.win_resolve_host(host, servers)
+    # Ask the physical link first, even when the desktop has a Fake-IP TUN.
+    for flag, addr_cls in (("-4", ipaddress.IPv4Address), ("-6", ipaddress.IPv6Address)):
+        try:
+            answer = subprocess.check_output(["resolvectl", "--legend=no", flag, "-i", iface,
+                                              "query", "--", host], timeout=4, stderr=subprocess.DEVNULL, text=True)
+            for field in answer.split():
+                try:
+                    return str(addr_cls(field.split("%", 1)[0]))
+                except ValueError:
+                    continue
+        except (OSError, subprocess.SubprocessError):
+            pass
     infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
     infos.sort(key=lambda item: item[0] != socket.AF_INET)
     return infos[0][4][0]
@@ -833,7 +840,7 @@ def resolve_relay(host, iface):
 class Inventory(control.RouteInventory):
     def resolve(self, host):
         if self.engine == "sing-box" or platform_ops.IS_WINDOWS:
-            return resolve_relay(host, self.uplink)
+            return resolve_relay(host, self.uplink, getattr(self, "uplink_dns", None))
         return super().resolve(host)
 
 
@@ -855,9 +862,13 @@ def discover(preset):
     nodes, skipped = eligible_nodes(doc, engine)
     if set(group["all"]) != set(nodes):
         raise control.ControlError("独立代理正在更新，请稍后复测。")
-    inventory = Inventory(selector, group["now"], nodes, skipped, control._uplink({}), profile_id(doc, engine),
+    uplink_info = current_uplink() if platform_ops.IS_WINDOWS else None
+    iface = uplink_info["interface"] if uplink_info else control._uplink({})
+    inventory = Inventory(selector, group["now"], nodes, skipped, iface, profile_id(doc, engine),
                      str(sock_path()), preset, (), directory(), ())
     inventory.engine = engine
+    if uplink_info:
+        inventory.uplink_dns = uplink_info["dns"]
     inventory.owners = {n:doc["owners"][n] for n in nodes}
     inventory.source_labels = {s["id"]:s["label"] for s in doc["sources"]}
     return inventory

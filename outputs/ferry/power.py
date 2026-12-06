@@ -82,6 +82,17 @@ def stop_services():
             return False
 
     # Stop the producers before taking the scan lock held by a full check.
+    if platform_ops.IS_WINDOWS:
+        attempt(subscription.write_private, "power.json", {"enabled": False})
+        attempt(subscription.systemctl, "disable", "--now")
+        attempt(_desktop_proxy().direct, force=subscription.enabled())
+        root = storage.state_dir()
+        for name in ("request-full", "request-claude-check"):
+            attempt((root / name).unlink, missing_ok=True)
+        if errors:
+            raise control.ControlError("\n".join(dict.fromkeys(errors)))
+        return
+
     attempt(units, "disable", "--now", PATH_UNIT, TIMER_UNIT)
     attempt(units, "stop", "ferry.service", "ferry-scheduled.service")
     with storage.scan_lock(wait=True), subscription.source_lock():

@@ -1,14 +1,20 @@
 """Read CZGPT's own published test in a fresh local Chromium profile."""
+import base64
 import contextlib
 import json
 import os
+from pathlib import Path
 import re
 import selectors
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import tempfile
 import time
+
+import platform_ops
 
 
 CZGPT = "https://www.czgptai.com/claude-env-check"
@@ -100,8 +106,228 @@ class PrivateBrowser:
         return result.get("result",{}).get("value")
 
 
+class _CdpWebSocket:
+    """Minimal stdlib RFC 6455 loopback WebSocket client for Windows Chrome/Edge CDP."""
+
+    def __init__(self, port, path, timeout=5.0):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.buf = bytearray()
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self.sock.sendall(req)
+        deadline = time.monotonic() + timeout
+        while b"\r\n\r\n" not in self.buf:
+            self._fill(deadline)
+        sep = self.buf.index(b"\r\n\r\n")
+        head = bytes(self.buf[:sep])
+        del self.buf[:sep + 4]
+        if not head.startswith(b"HTTP/1.1 101"):
+            self.close()
+            raise PageError("浏览器调试连接握手失败")
+
+    def _fill(self, deadline):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("websocket timeout")
+        self.sock.settimeout(rem)
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise PageError("浏览器提前退出")
+        self.buf.extend(chunk)
+
+    def _read_exact(self, n, deadline):
+        while len(self.buf) < n:
+            self._fill(deadline)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | opcode])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def recv_text(self, deadline):
+        fragments = []
+        while True:
+            b1, b2 = self._read_exact(2, deadline)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
+            mask = self._read_exact(4, deadline) if masked else None
+            data = self._read_exact(length, deadline)
+            if mask is not None:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 0x8:
+                raise PageError("浏览器提前退出")
+            if opcode == 0x9:
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:
+                continue
+            fragments.append(data)
+            if fin:
+                return b"".join(fragments).decode("utf-8", errors="replace")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class _WinPrivateBrowser(PrivateBrowser):
+    """Windows Chrome/Edge CDP client over loopback WebSocket."""
+
+    def __init__(self, process, ws, proxy=None):
+        self.process = process
+        self.ws = ws
+        self.request_id = 0
+        self.session = None
+        self.proxy = proxy
+        self.authenticated = False
+        self.challenged_requests = set()
+
+    def _send(self, method, params=None, attached=True):
+        self.request_id += 1
+        request = {"id": self.request_id, "method": method, "params": params or {}}
+        if attached and self.session:
+            request["sessionId"] = self.session
+        self.ws.send_text(json.dumps(request))
+        return request["id"]
+
+    def command(self, method, params=None, timeout=5, attached=True):
+        call = self._send(method, params, attached)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                raw = self.ws.recv_text(deadline)
+            except (TimeoutError, socket.timeout):
+                break
+            response = json.loads(raw)
+            if response.get("id") == call:
+                if "error" in response:
+                    raise PageError("浏览器未能执行页面操作")
+                return response.get("result", {})
+            self._network_event(response)
+        raise PageError("浏览器响应超时")
+
+
+def _win_browser_binary():
+    for name in ("chrome.exe", "msedge.exe", "chromium.exe", "chrome", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    roots = [os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA")]
+    rels = (
+        r"Google\Chrome\Application\chrome.exe",
+        r"Microsoft\Edge\Application\msedge.exe",
+        r"Chromium\Application\chrome.exe",
+    )
+    for root in roots:
+        if not root:
+            continue
+        for rel in rels:
+            candidate = Path(root) / rel
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+@contextlib.contextmanager
+def _win_browser(proxy=None):
+    binary = _win_browser_binary()
+    if not binary:
+        raise PageError("未安装 Chrome 或 Edge 浏览器")
+    with tempfile.TemporaryDirectory(prefix="ferry-browser-", ignore_cleanup_errors=True) as directory:
+        args = [
+            binary, "--remote-debugging-port=0", "--headless=new",
+            "--user-data-dir=" + directory, "--no-first-run",
+            "--no-default-browser-check", "--disable-gpu",
+        ]
+        if proxy:
+            port, token = proxy
+            if type(port) is not int or not (1 <= port <= 65535) or not isinstance(token, str) or not token:
+                raise PageError("本地代理参数无效")
+            args.append(f"--proxy-server=http://127.0.0.1:{port}")
+        args.append("about:blank")
+        proc = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, **platform_ops.popen_kwargs(),
+        )
+        ws = None
+        try:
+            active_file = Path(directory) / "DevToolsActivePort"
+            deadline = time.monotonic() + 8.0
+            cdp_port = None
+            ws_path = None
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise PageError("浏览器提前退出")
+                try:
+                    lines = active_file.read_text(encoding="utf-8").splitlines()
+                    if len(lines) >= 2 and lines[0].strip().isdigit() and lines[1].strip().startswith("/"):
+                        cdp_port = int(lines[0].strip())
+                        ws_path = lines[1].strip()
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.08)
+            if cdp_port is None:
+                raise PageError("临时浏览器调试接口启动超时")
+            ws = _CdpWebSocket(cdp_port, ws_path, timeout=5.0)
+            yield _WinPrivateBrowser(proc, ws, proxy)
+        finally:
+            if ws is not None:
+                ws.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=4, **platform_ops.popen_kwargs(),
+                    )
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+
 @contextlib.contextmanager
 def _browser(proxy=None):
+    if platform_ops.IS_WINDOWS:
+        with _win_browser(proxy) as page:
+            yield page
+        return
     binary = next((p for name in ("google-chrome","chromium","chromium-browser")
                    if (p := shutil.which(name))), None)
     if not binary:
@@ -151,7 +377,7 @@ _CZ_READ = r"""(() => {
   const panel = end.parentElement;
   const text = panel.innerText.split('\n').map(t => t.trim()).filter(Boolean);
   const score = text.find(t => /^\d{1,3}$/.test(t));
-  const level = text.find(t => /(高|中|低)风险/.test(t) && t.length < 26);
+  const level = text.find(t => /((高|中|低)风险|高危|低危|安全环境|限制环境)/.test(t) && t.length < 26);
   const signals = Array.from(document.querySelectorAll('h4')).map(h => {
     const card = h.closest('.cursor-pointer');
     const flag = card && card.querySelector('div.shrink-0 span');

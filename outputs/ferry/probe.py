@@ -293,11 +293,15 @@ def _result(error, seconds=0.0, status=0):
 
 
 def _request(curl, port, token, endpoint, timeout):
-    args = [curl, "-q", "--silent", "--show-error", "--http2", "--compressed",
-            "--noproxy", "", "--proxy", f"http://127.0.0.1:{port}", "--config", "-",
-            "--connect-timeout", str(min(timeout, 5)), "--max-time", str(timeout),
-            "-H", "Accept-Language: en-US,en;q=0.9",
-            "-w", "\n%{http_code}\t%{time_total}\t%{content_type}"]
+    args = [curl, "-q", "--silent", "--show-error"]
+    if not platform_ops.IS_WINDOWS:
+        # Windows' built-in Schannel curl.exe is compiled without HTTP/2 support.
+        args.append("--http2")
+    args += ["--compressed",
+             "--noproxy", "", "--proxy", f"http://127.0.0.1:{port}", "--config", "-",
+             "--connect-timeout", str(min(timeout, 5)), "--max-time", str(timeout),
+             "-H", "Accept-Language: en-US,en;q=0.9",
+             "-w", "\n%{http_code}\t%{time_total}\t%{content_type}"]
     for header in endpoint.headers:
         args += ["-H", header]
     if endpoint.post:
@@ -393,7 +397,7 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
         return []
     if transport and len(nodes) > 5:
         raise ValueError("TCP 重传复核最多同时比较 5 条候选线路")
-    curl = shutil.which("curl") or shutil.which("curl.exe")
+    curl = (shutil.which("curl.exe") or shutil.which("curl")) if platform_ops.IS_WINDOWS else shutil.which("curl")
     core = core_runtime.binary(engine)
     if not curl:
         raise RuntimeError("线路检测需要 curl")

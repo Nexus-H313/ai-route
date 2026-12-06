@@ -125,8 +125,15 @@ def claim(*, refresh_environment=True):
 
 def direct(*, force=False):
     with desktop_lock():
-        if not backup() and not force:
+        saved = backup()
+        if not saved and not force:
             return ""
-        backend().write({"ProxyEnable": 0})
+        reg = backend()
+        current = reg.read()
+        applied = saved["applied"] if saved else target()
+        # Only disable Windows system proxy if it still points to Ferry (don't clobber Clash/other proxy).
+        if (current.get("ProxyEnable") == 1
+                and current.get("ProxyServer") in (applied.get("ProxyServer"), f"127.0.0.1:{subscription.proxy_port()}", "")):
+            reg.write({"ProxyEnable": 0})
         (subscription.directory() / BACKUP).unlink(missing_ok=True)
     return "系统代理已关闭，使用原始网络。"

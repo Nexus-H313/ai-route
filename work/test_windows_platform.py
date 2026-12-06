@@ -76,6 +76,23 @@ class WindowsPlatformTest(unittest.TestCase):
         self.assertEqual(iface6, "WLAN")
         self.assertEqual(dns6, ["2001:4860:4860::8888"])
 
+        clash_tun_raw = json.dumps([
+            {"Alias": "Meta", "Description": "Meta Tunnel", "NextHop": "198.18.0.2",
+             "Metric": 0, "Family": 4, "Dns": ["198.18.0.2", "fdfe:dcba:9876::2"]},
+            {"Alias": "Meta", "Description": "Meta Tunnel", "NextHop": "fdfe:dcba:9876::2",
+             "Metric": 0, "Family": 6, "Dns": ["198.18.0.2", "fdfe:dcba:9876::2"]},
+            {"Alias": "WLAN", "Description": "Intel(R) Wi-Fi 6E AX211", "NextHop": "192.168.1.1",
+             "Metric": 30, "Family": 4, "Dns": ["192.168.1.1", "fe80::1"]},
+        ])
+        iface_phys, dns_phys = platform_ops.parse_win_uplink_json(clash_tun_raw)
+        self.assertEqual(iface_phys, "WLAN")
+        self.assertEqual(dns_phys, ["192.168.1.1"])
+        self.assertTrue(platform_ops._is_virtual_ip("198.18.0.89"))
+        self.assertTrue(platform_ops._is_virtual_ip("2001:2::57"))
+        self.assertTrue(platform_ops._is_virtual_ip("fdfe:dcba:9876::2"))
+        self.assertFalse(platform_ops._is_virtual_ip("104.25.244.197"))
+        self.assertFalse(platform_ops._is_virtual_ip("2606:4700::1"))
+
     def test_win_proxy_claim_detect_external_and_direct_cleanup(self):
         reg = MemoryRegistry()
         sub.write_private("power.json", {"enabled": True})
@@ -101,6 +118,14 @@ class WindowsPlatformTest(unittest.TestCase):
             win_proxy.direct()
             self.assertEqual(reg.data["ProxyEnable"], 0)
             self.assertEqual(win_proxy.status(), "off")
+            self.assertIsNone(win_proxy.backup())
+
+            # Do not clobber another proxy (e.g. Clash) if user switched away from Ferry.
+            win_proxy.claim()
+            reg.data["ProxyServer"] = "127.0.0.1:7897"
+            reg.data["ProxyEnable"] = 1
+            win_proxy.direct(force=True)
+            self.assertEqual(reg.data["ProxyEnable"], 1)
             self.assertIsNone(win_proxy.backup())
 
     def test_windows_mihomo_config_uses_loopback_http_controller(self):
@@ -379,6 +404,31 @@ class WindowsRealIntegrationTest(unittest.TestCase):
 
     def test_real_singbox_exe_check_and_live_http_controller(self):
         self._exercise_real_core("sing-box")
+
+    def test_real_probe_request_uses_compatible_windows_curl_flags(self):
+        from targets import Endpoint
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"User-agent: *\nDisallow: /private\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        t = threading.Thread(target=server.handle_request, daemon=True)
+        t.start()
+        endpoint = Endpoint("Test", f"http://127.0.0.1:{server.server_port}/robots.txt", "claude-public")
+        res = probe._request(platform_ops.curl_bin(), server.server_port, "tok", endpoint, 5)
+        t.join(timeout=3)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["status"], 200)
 
     def test_real_probe_listeners_mihomo_and_singbox(self):
         uplink = sub.current_uplink()
