@@ -1,6 +1,8 @@
 """Workspace pages for the PySide6 Ferry desktop application, faithful to Linux GTK design."""
 from datetime import date, datetime
+import html
 import math
+import re
 import threading
 import time
 
@@ -18,7 +20,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -40,6 +42,7 @@ from qt_widgets import (
     SegmentedControl,
     ToggleSwitch,
     TrendTile,
+    app_pixmap,
     brand_pixmap,
     clock,
     duration,
@@ -1987,6 +1990,85 @@ class SettingsPage(QWidget):
             self.syncing = False
 
 
+def _render_release_notes_html(text, pal):
+    """Convert GitHub Release Markdown into clean, theme-aware HTML for QTextBrowser."""
+    code_bg = pal.get("inset", "#f1f2f5")
+    code_ink = pal.get("ink", "#1d1d1f")
+    link_ink = pal.get("blue", "#005bc2")
+    muted_ink = pal.get("muted", "#555963")
+
+    def fmt_inline(raw):
+        tokens = []
+
+        def stash(snippet):
+            tokens.append(snippet)
+            return f"\x00T{len(tokens) - 1}\x00"
+
+        escaped = html.escape(raw)
+        escaped = re.sub(
+            r"`([^`]+)`",
+            lambda m: stash(
+                f"<span style='background-color:{code_bg};color:{code_ink};"
+                f"font-family:Consolas,\"Cascadia Mono\",monospace;font-size:12px;'>"
+                f"&nbsp;{m.group(1)}&nbsp;</span>"
+            ),
+            escaped,
+        )
+        escaped = re.sub(
+            r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
+            lambda m: stash(f"<a href='{m.group(2)}' style='color:{link_ink};text-decoration:none;'>{m.group(1)}</a>"),
+            escaped,
+        )
+        escaped = re.sub(
+            r"(https?://[^\s<>]+)",
+            lambda m: stash(f"<a href='{m.group(1)}' style='color:{link_ink};text-decoration:none;'>{m.group(1)}</a>"),
+            escaped,
+        )
+        escaped = re.sub(r"\*\*(.+?)\*\*", lambda m: f"<b>{m.group(1).strip()}</b>", escaped)
+        for idx, snippet in enumerate(tokens):
+            escaped = escaped.replace(f"\x00T{idx}\x00", snippet)
+        return escaped
+
+    lines = (text or "").replace("\r\n", "\n").splitlines()
+    blocks = []
+    in_list = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if in_list:
+                blocks.append("</ul>")
+                in_list = False
+            continue
+        heading = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        bullet = re.match(r"^[-*•]\s+(.+)$", stripped)
+        if heading:
+            if in_list:
+                blocks.append("</ul>")
+                in_list = False
+            blocks.append(
+                f"<p style='margin:10px 0 6px 0;font-size:14px;font-weight:700;color:{code_ink};'>"
+                f"{fmt_inline(heading.group(2))}</p>"
+            )
+        elif bullet:
+            if not in_list:
+                blocks.append("<ul style='margin:6px 0 8px 0;padding-left:18px;'>")
+                in_list = True
+            blocks.append(f"<li style='margin:4px 0;line-height:155%;'>{fmt_inline(bullet.group(1))}</li>")
+        else:
+            if in_list:
+                blocks.append("</ul>")
+                in_list = False
+            style = f"color:{muted_ink};font-size:12.5px;" if stripped.startswith("**Full Changelog**") else ""
+            blocks.append(f"<p style='margin:5px 0;line-height:155%;{style}'>{fmt_inline(stripped)}</p>")
+    if in_list:
+        blocks.append("</ul>")
+    body = "".join(blocks) or f"<p style='color:{muted_ink};'>该版本未附带更新说明，可前往 GitHub Release 页面查看详情。</p>"
+    return (
+        f"<div style='font-family:\"Segoe UI\",\"Microsoft YaHei UI\",sans-serif;"
+        f"font-size:13px;color:{code_ink};line-height:155%;'>{body}</div>"
+    )
+
+
 class UpdateDialog(QDialog):
     """Modal dialog for reviewing release notes and running SHA-256 verified Windows updates."""
 
@@ -1999,30 +2081,63 @@ class UpdateDialog(QDialog):
         self.info = info
         self._downloading = False
         self._cancel = threading.Event()
+        theme_mode = getattr(owner, "theme_mode", "system")
+        pal = qt_theme.palette(theme_mode)
 
         self.setWindowTitle(f"发现新版本 v{info['latest']}")
-        self.resize(520, 380)
+        self.resize(600, 480)
+        self.setMinimumSize(520, 380)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(14)
 
-        lay.addWidget(make_label(f"Ferry v{info['latest']} 已发布", "sectionTitle"))
-        size_mb = f" · 约 {info['setup_size'] / (1024 * 1024):.1f} MB" if info.get("setup_size") else ""
-        lay.addWidget(make_label(f"当前版本：v{info['current']}  →  最新版本：v{info['latest']}{size_mb}", "muted"))
+        # Clean app header: icon + title + version chip
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        logo = QLabel()
+        logo.setPixmap(app_pixmap(44))
+        logo.setFixedSize(44, 44)
+        head.addWidget(logo, 0, Qt.AlignmentFlag.AlignTop)
 
-        notes = QPlainTextEdit()
+        title_col = QVBoxLayout()
+        title_col.setSpacing(6)
+        title_lbl = make_label(f"Ferry v{info['latest']} 已发布", "heroTitle", wrap=False)
+        title_col.addWidget(title_lbl)
+
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(8)
+        ver_chip = make_label(f"v{info['current']}  →  v{info['latest']}", "chip", wrap=False)
+        set_prop(ver_chip, "state", "good")
+        meta_row.addWidget(ver_chip)
+        size_mb = f"安装包约 {info['setup_size'] / (1024 * 1024):.1f} MB" if info.get("setup_size") else "Windows 安装包"
+        meta_row.addWidget(make_label(f"{size_mb} · SHA-256 校验", "kicker", wrap=False))
+        meta_row.addStretch()
+        title_col.addLayout(meta_row)
+        head.addLayout(title_col, 1)
+        lay.addLayout(head)
+
+        # Styled Markdown release notes card (no raw **/`/` or harsh focus underline)
+        notes_card, notes_lay = make_card((14, 12, 14, 12), 0, role="card")
+        notes = QTextBrowser()
         notes.setReadOnly(True)
-        notes.setPlainText(info.get("notes") or "该版本未附带更新说明，可前往 GitHub Release 页面查看详情。")
-        lay.addWidget(notes, 1)
+        notes.setOpenExternalLinks(True)
+        notes.setFrameShape(QFrame.Shape.NoFrame)
+        notes.setStyleSheet("QTextBrowser { background: transparent; border: none; padding: 0px; }")
+        notes.setHtml(_render_release_notes_html(info.get("notes") or "", pal))
+        notes_lay.addWidget(notes, 1)
+        lay.addWidget(notes_card, 1)
 
         self.status_lbl = make_label("", "kicker")
         self.status_lbl.setVisible(False)
         lay.addWidget(self.status_lbl)
 
         self.bar = QProgressBar()
+        self.bar.setProperty("role", "quota")
         self.bar.setTextVisible(False)
         self.bar.setVisible(False)
         lay.addWidget(self.bar)
+
+        lay.addWidget(make_divider())
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
