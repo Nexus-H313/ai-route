@@ -5,7 +5,7 @@ from ctypes import wintypes
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import secrets
 import shutil
 import socket
@@ -309,13 +309,13 @@ def win_resolve_host(host, dns_servers=None, timeout=2.5):
 
 
 def _normalize_win_app_name(path):
-    base = os.path.basename(path or "")
+    win_path = PureWindowsPath(path or "")
+    base = win_path.name
     if base.lower().endswith(".exe"):
         base = base[:-4]
     if not base:
         return ""
-    parts = Path(path).parts
-    if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in parts):
+    if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in win_path.parts):
         return "Antigravity"
     return {
         "codex": "Codex",
