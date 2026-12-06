@@ -120,6 +120,22 @@ def _quota_summary(usage):
     return " · ".join(parts), expiry, fraction
 
 
+_SOURCE_CACHE = {"stamp": object(), "doc": {}}
+
+
+def _cached_source_doc():
+    path = subscription.directory() / "source.json"
+    try:
+        st = path.stat()
+        stamp = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        stamp = (str(path), None)
+    if stamp != _SOURCE_CACHE["stamp"]:
+        _SOURCE_CACHE["stamp"] = stamp
+        _SOURCE_CACHE["doc"] = subscription.load()
+    return _SOURCE_CACHE["doc"]
+
+
 def _leaders(rows, key):
     if not rows:
         return []
@@ -262,7 +278,7 @@ class HomePage(QWidget):
             self.trend_scale.setToolTip("")
         self.trend_scale.setText(scale)
 
-        doc = subscription.load()
+        doc = _cached_source_doc()
         sources = doc.get("sources", [])
         if subscription.enabled():
             self.source_lbl.setText(f"{len(sources)} 份订阅")
@@ -425,8 +441,9 @@ class ServicePage(QWidget):
         hdr.setHighlightSections(False)
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col in range(1, 6):
-            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        for col, width in ((1, 180), (2, 82), (3, 94), (4, 94), (5, 58)):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col, width)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.cellDoubleClicked.connect(self._row_double_clicked)
         ranking_lay.addWidget(self.table, 1)
@@ -632,6 +649,7 @@ class ServicePage(QWidget):
 
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        self.table.setUpdatesEnabled(False)
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         for row in table:
@@ -669,6 +687,7 @@ class ServicePage(QWidget):
             for col in range(2, 6):
                 self.table.setItem(r, col, _NumericItem("—", float("inf"), right))
         self.table.setSortingEnabled(True)
+        self.table.setUpdatesEnabled(True)
         if selected:
             for r in range(self.table.rowCount()):
                 if self.table.item(r, 0).text() == selected:
@@ -687,6 +706,7 @@ class ClaudeDetailPage(QWidget):
         self.scope = "route"
         self.data = {}
         self.empty_text = "暂无检测记录"
+        self._render_key = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
@@ -725,7 +745,8 @@ class ClaudeDetailPage(QWidget):
     def _scope_changed(self, key):
         if key != self.scope:
             self.scope = key
-            self._render()
+            self._render_key = None
+            self.refresh()
 
     def _clear_body(self):
         while self.body_lay.count():
@@ -771,7 +792,10 @@ class ClaudeDetailPage(QWidget):
             self.empty_text = "请先启动代理，再进行环境检测。"
         else:
             self.empty_text = "暂无检测记录"
-        self._render()
+        render_key = (self.scope, active_node, self.data, self.empty_text, issue)
+        if render_key != self._render_key:
+            self._render_key = render_key
+            self._render()
 
     def _stamp(self, record):
         t = record.get("checked")
@@ -1028,7 +1052,7 @@ class SourcesPage(QWidget):
             if item.widget():
                 item.widget().deleteLater()
 
-        doc = subscription.load()
+        doc = _cached_source_doc()
         sources = doc.get("sources", [])
         self.summary_lbl.setText(f"已添加的订阅 · {len(sources)}")
         self.refresh_all_btn.setEnabled(bool(sources) and not self.busy)
@@ -1301,7 +1325,7 @@ class ProxyPage(QWidget):
             idx = self.follow_combo.findData(subscription.general_follow())
             if idx >= 0:
                 self.follow_combo.setCurrentIndex(idx)
-            doc = subscription.load()
+            doc = _cached_source_doc()
             names = [n["name"] for n in doc.get("nodes", [])]
             existing = [self.node_combo.itemData(i) for i in range(self.node_combo.count())]
             if existing != ["", *names]:
@@ -1345,6 +1369,13 @@ class ConnectionsPage(QWidget):
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
+        self._file_stamp = None
+        self._last_query = None
+        self._cached_rows = []
+        self._cached_online = False
+        self._cached_checked = 0
+        self._cached_live = False
+        self._rendered = None
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
@@ -1372,31 +1403,54 @@ class ConnectionsPage(QWidget):
         hdr = self.table.horizontalHeader()
         hdr.setHighlightSections(False)
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setColumnWidth(1, 130)
+        for col, mode, width in (
+            (0, QHeaderView.ResizeMode.Interactive, 86),
+            (1, QHeaderView.ResizeMode.Interactive, 124),
+            (2, QHeaderView.ResizeMode.Stretch, 160),
+            (3, QHeaderView.ResizeMode.Stretch, 180),
+            (4, QHeaderView.ResizeMode.Interactive, 112),
+            (5, QHeaderView.ResizeMode.Interactive, 76),
+        ):
+            hdr.setSectionResizeMode(col, mode)
+            if mode == QHeaderView.ResizeMode.Interactive:
+                self.table.setColumnWidth(col, width)
         table_lay.addWidget(self.table, 1)
         root.addWidget(table_card, 1)
 
     def refresh(self):
         now = int(time.time())
-        data = storage.read_json(connection_history.FILE)
-        live = bool(data.get("online") and now - data.get("checked", 0) <= 18)
-        rows = connection_history.recent(data.get("rows", []), now)
+        path = storage.state_dir() / connection_history.FILE
+        try:
+            st = path.stat()
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            stamp = None
         query = self.search.text().strip().casefold()
+        live = bool(self._cached_online and now - self._cached_checked <= 18)
+        if stamp == self._file_stamp and query == self._last_query and live == self._cached_live:
+            return
+        if stamp != self._file_stamp:
+            data = storage.read_json(connection_history.FILE)
+            self._cached_online = bool(data.get("online"))
+            self._cached_checked = data.get("checked", 0) or 0
+            self._cached_rows = connection_history.recent(data.get("rows", []), now)
+            self._file_stamp = stamp
+            live = bool(self._cached_online and now - self._cached_checked <= 18)
+        self._cached_live = live
+        self._last_query = query
+
+        rows = self._cached_rows
         if query:
             rows = [
                 r for r in rows
                 if query in f"{r.get('app','')} {r.get('host','')} {r.get('route','')} {r.get('group','')}".casefold()
             ]
+        live = self._cached_live
         self.meta_lbl.setText(("正在记录" if live else "等待本地代理连接记录") + f" · 近 24 小时 {len(rows)} 条")
+
         today = datetime.fromtimestamp(now).date()
-        self.table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
+        rendered = []
+        for row in rows:
             last = datetime.fromtimestamp(row.get("last") or now)
             when = last.strftime("%H:%M:%S" if last.date() == today else "%m-%d %H:%M")
             app = row.get("app", "未识别")
@@ -1406,17 +1460,40 @@ class ConnectionsPage(QWidget):
                 app = "旧端口 · 应用未识别"
             state = ("连接中" if live else "上次可见") if row.get("active") else "已结束"
             tip = f"{app}  ·  {row.get('host', '')}\n{row.get('group', '')}  ·  {row.get('route', '')}"
-            for col, text in enumerate((when, app, row.get("route", ""), row.get("host", ""), row.get("group", ""), state)):
-                item = QTableWidgetItem(str(text))
-                item.setToolTip(tip)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.table.setItem(i, col, item)
+            rendered.append((when, app, row.get("route", ""), row.get("host", ""), row.get("group", ""), state, tip))
+        if rendered == self._rendered:
+            return
+        self._rendered = rendered
+
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(rendered))
+            for i, entry in enumerate(rendered):
+                tip = entry[6]
+                for col in range(6):
+                    text = str(entry[col])
+                    item = self.table.item(i, col)
+                    if item is None:
+                        item = QTableWidgetItem(text)
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                        self.table.setItem(i, col, item)
+                    elif item.text() != text:
+                        item.setText(text)
+                    if item.toolTip() != tip:
+                        item.setToolTip(tip)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
 
 class StatsPage(QWidget):
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
+        self._busy = False
+        self._loaded_key = None
+        self._next_read = 0.0
+        self._rows = []
+        self._began = None
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
@@ -1429,18 +1506,18 @@ class StatsPage(QWidget):
         for days, title in ((1, "今天"), (7, "近 7 天"), (30, "近 30 天")):
             self.days_combo.addItem(title, days)
         self.days_combo.setCurrentIndex(1)
-        self.days_combo.currentIndexChanged.connect(self.refresh)
+        self.days_combo.currentIndexChanged.connect(lambda: self.refresh(force=True))
 
         self.svc_combo = FerryComboBox()
         self.svc_combo.addItem("全部服务", "all")
         for key in PRESETS:
             self.svc_combo.addItem(SERVICE_NAMES[key], key)
-        self.svc_combo.currentIndexChanged.connect(self.refresh)
+        self.svc_combo.currentIndexChanged.connect(lambda: self.refresh(force=True))
 
         self.order_combo = FerryComboBox()
         for key, title in (("rate", "按稳定性"), ("connections", "按连接数"), ("bytes", "按流量")):
             self.order_combo.addItem(title, key)
-        self.order_combo.currentIndexChanged.connect(self.refresh)
+        self.order_combo.currentIndexChanged.connect(self._render)
 
         bar.addWidget(self.days_combo)
         bar.addWidget(self.svc_combo)
@@ -1477,8 +1554,9 @@ class StatsPage(QWidget):
         hdr.setHighlightSections(False)
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col in range(1, 7):
-            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        for col, width in ((1, 96), (2, 82), (3, 82), (4, 82), (5, 76), (6, 98)):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col, width)
         table_lay.addWidget(self.table, 1)
         root.addWidget(table_card, 1)
 
@@ -1489,8 +1567,9 @@ class StatsPage(QWidget):
         for combo in (self.days_combo, self.svc_combo, self.order_combo):
             combo.set_theme_mode(mode)
 
-    def refresh(self):
+    def refresh(self, force=False):
         if not subscription.enabled():
+            self._rows, self._began = [], None
             self.table.setRowCount(0)
             self.stable_lbl.setText("等待可比较的样本")
             self.used_lbl.setText("本期暂无新连接")
@@ -1500,7 +1579,30 @@ class StatsPage(QWidget):
         days = self.days_combo.currentData() or 7
         service = self.svc_combo.currentData() or "all"
         scope = "" if service == "all" else service
-        rows, began = subscription_stats.report(days, scope, time.time())
+        key = (days, scope)
+        if self._busy or (not force and key == self._loaded_key and time.monotonic() < self._next_read):
+            return
+        self._busy = True
+
+        def read():
+            return subscription_stats.report(days, scope, time.time())
+
+        def done(ok, value):
+            self._busy = False
+            if not ok:
+                self.summary_lbl.setText("暂时无法读取统计，将自动重试。")
+                self._next_read = time.monotonic() + 5
+                return
+            self._loaded_key = key
+            self._next_read = time.monotonic() + 5
+            self._rows, self._began = value
+            self._render()
+
+        self.owner.bridge.run(read, done)
+
+    def _render(self):
+        rows = list(self._rows)
+        began = self._began
         order = self.order_combo.currentData() or "rate"
 
         stable = [dict(r, percent=round(100 * r["rate"], 1)) for r in rows if r["eligible"]]
@@ -1521,24 +1623,28 @@ class StatsPage(QWidget):
 
         rows.sort(key=sort_key)
         self.summary_lbl.setText(f"用量统计始于 {clock(began)}" if began else "等待本地代理开始记录用量。")
-        self.table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            rate = "待检测" if row["rate"] is None else f"{row['rate']:.1%}" + ("" if row["eligible"] else " *")
-            vals = (
-                row["label"],
-                rate,
-                str(row["rounds"]),
-                str(row["nodes"]),
-                str(row["days"]),
-                str(row["connections"]),
-                format_bytes(row["bytes"]),
-            )
-            for col, text in enumerate(vals):
-                item = QTableWidgetItem(text)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if col >= 1:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(i, col, item)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                rate = "待检测" if row["rate"] is None else f"{row['rate']:.1%}" + ("" if row["eligible"] else " *")
+                vals = (
+                    row["label"],
+                    rate,
+                    str(row["rounds"]),
+                    str(row["nodes"]),
+                    str(row["days"]),
+                    str(row["connections"]),
+                    format_bytes(row["bytes"]),
+                )
+                for col, text in enumerate(vals):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if col >= 1:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    self.table.setItem(i, col, item)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
 
 class SettingsPage(QWidget):

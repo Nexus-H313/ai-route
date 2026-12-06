@@ -29,14 +29,16 @@ class Supervisor:
         self._proxy_guard = None
 
     def runtime_state(self):
-        with self._lock:
-            if self._state in ("starting", "stopping"):
-                return self._state
-            if self._proc is not None and self._proc.poll() is None:
-                return "running"
-            if not subscription.stopped() and subscription.enabled() and self._proxy_guard and self._proxy_guard.is_alive():
-                return "restarting"
-            return "stopped"
+        state = self._state
+        if state in ("starting", "stopping"):
+            return state
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return "running"
+        guard = self._proxy_guard
+        if not subscription.stopped() and subscription.enabled() and guard is not None and guard.is_alive():
+            return "restarting"
+        return "stopped"
 
     def _cleanup_config(self):
         if self._config_path is not None:

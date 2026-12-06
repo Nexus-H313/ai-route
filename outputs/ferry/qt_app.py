@@ -208,8 +208,8 @@ class FerryMainWindow(QMainWindow):
         self.navigate("home")
 
         self.timer = QTimer(self)
-        self.timer.setInterval(1200)
-        self.timer.timeout.connect(self.refresh_all)
+        self.timer.setInterval(2000)
+        self.timer.timeout.connect(self._on_timer)
         self.timer.start()
 
         # On Windows, resume the local proxy automatically if it was left enabled.
@@ -250,6 +250,7 @@ class FerryMainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self.refresh_all()
 
     def _refresh_icons(self):
         pal = qt_theme.palette(self.theme_mode)
@@ -514,6 +515,15 @@ class FerryMainWindow(QMainWindow):
             self.quit_ferry()
             return
         event.accept()
+
+    def _on_timer(self):
+        if not self.isVisible():
+            if not self.power_busy:
+                unit = power.managed_unit()
+                self.power_state = power.runtime_state(unit) if unit else "stopped"
+                self._render_power()
+            return
+        self.refresh_all()
 
     def refresh_all(self):
         self._sync_pending_target()

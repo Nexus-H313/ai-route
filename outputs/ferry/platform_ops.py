@@ -377,7 +377,19 @@ def win_local_apps(port, compat_port=7890):
         if base.lower().endswith(".exe"):
             base = base[:-4]
         if base:
-            apps[(local_ip, local_port)] = (base[:80], "process")
+            parts = Path(path).parts
+            if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in parts):
+                name = "Antigravity"
+            else:
+                name = {
+                    "codex": "Codex",
+                    "chrome": "Chrome",
+                    "msedge": "Edge",
+                    "firefox": "Firefox",
+                    "chatgpt": "ChatGPT",
+                    "antigravity": "Antigravity",
+                }.get(base.lower(), base[:80])
+            apps[(local_ip, local_port)] = (name, "process")
     return apps
 
 

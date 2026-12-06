@@ -209,6 +209,21 @@ class WindowsPlatformTest(unittest.TestCase):
             self.assertEqual(sup.runtime_state(), "stopped")
             self.assertFalse(fake_proc.alive)
 
+    def test_runtime_state_does_not_block_on_lock(self):
+        import threading
+        sup = win_supervisor.Supervisor()
+        sup._state = "starting"
+        sup._lock.acquire()
+        observed = []
+        try:
+            thread = threading.Thread(target=lambda: observed.append(sup.runtime_state()))
+            thread.start()
+            thread.join(timeout=0.5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(observed, ["starting"])
+        finally:
+            sup._lock.release()
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is not installed in this Python environment")
 class QtGuiSmokeTest(unittest.TestCase):
@@ -257,6 +272,12 @@ class QtGuiSmokeTest(unittest.TestCase):
                 self.assertEqual(win.service_page.table.rowCount(), 2)
                 self.assertEqual(win.service_page.current_lbl.text(), "HK-01")
                 self.assertEqual(len(win.home_page.plots["gemini"].points), 3)
+                # Ensure no table uses ResizeToContents (causes O(N^2) UI freezes on 500 rows).
+                from PySide6.QtWidgets import QHeaderView
+                for table in (win.service_page.table, win.connections_page.table, win.stats_page.table):
+                    hdr = table.horizontalHeader()
+                    for col in range(table.columnCount()):
+                        self.assertNotEqual(hdr.sectionResizeMode(col), QHeaderView.ResizeMode.ResizeToContents)
             finally:
                 win.timer.stop()
                 if win.tray is not None:
