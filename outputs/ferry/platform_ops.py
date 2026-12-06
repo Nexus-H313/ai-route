@@ -308,8 +308,27 @@ def win_resolve_host(host, dns_servers=None, timeout=2.5):
     raise socket.gaierror(f"unable to resolve physical IP for {host}")
 
 
+def _normalize_win_app_name(path):
+    base = os.path.basename(path or "")
+    if base.lower().endswith(".exe"):
+        base = base[:-4]
+    if not base:
+        return ""
+    parts = Path(path).parts
+    if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in parts):
+        return "Antigravity"
+    return {
+        "codex": "Codex",
+        "chrome": "Chrome",
+        "msedge": "Edge",
+        "firefox": "Firefox",
+        "chatgpt": "ChatGPT",
+        "antigravity": "Antigravity",
+    }.get(base.lower(), base[:80])
+
+
 def win_local_apps(port, compat_port=7890):
-    """Map local loopback client endpoints (ip, port) -> (app_name, 'process') via iphlpapi."""
+    """Map local IPv4/IPv6 loopback client endpoints (ip, port) -> (app_name, 'process') via iphlpapi."""
     if not IS_WINDOWS:
         return {}
     try:
@@ -328,21 +347,24 @@ def win_local_apps(port, compat_port=7890):
             ("dwOwningPid", wintypes.DWORD),
         ]
 
+    class MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+        _fields_ = [
+            ("ucLocalAddr", ctypes.c_ubyte * 16),
+            ("dwLocalScopeId", wintypes.DWORD),
+            ("dwLocalPort", wintypes.DWORD),
+            ("ucRemoteAddr", ctypes.c_ubyte * 16),
+            ("dwRemoteScopeId", wintypes.DWORD),
+            ("dwRemotePort", wintypes.DWORD),
+            ("dwState", wintypes.DWORD),
+            ("dwOwningPid", wintypes.DWORD),
+        ]
+
     AF_INET = 2
+    AF_INET6 = 23
     TCP_TABLE_OWNER_PID_CONNECTIONS = 4
     MIB_TCP_STATE_ESTAB = 5
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
-    size = wintypes.DWORD(0)
-    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
-    if not size.value:
-        return {}
-    buf = ctypes.create_string_buffer(size.value)
-    if iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != 0:
-        return {}
-
-    count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
-    rows = (MIB_TCPROW_OWNER_PID * count).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
     exe_cache = {}
 
     def process_path(pid):
@@ -361,9 +383,21 @@ def win_local_apps(port, compat_port=7890):
         exe_cache[pid] = name
         return name
 
+    def read_table(family, row_type):
+        size = wintypes.DWORD(0)
+        iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+        if not size.value:
+            return ()
+        buf = ctypes.create_string_buffer(size.value)
+        if iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != 0:
+            return ()
+        count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+        return (row_type * count).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
+
     apps = {}
     targets = {port, compat_port}
-    for row in rows:
+
+    for row in read_table(AF_INET, MIB_TCPROW_OWNER_PID):
         if row.dwState != MIB_TCP_STATE_ESTAB:
             continue
         remote_ip = socket.inet_ntoa(row.dwRemoteAddr.to_bytes(4, "little"))
@@ -372,24 +406,27 @@ def win_local_apps(port, compat_port=7890):
             continue
         local_ip = socket.inet_ntoa(row.dwLocalAddr.to_bytes(4, "little"))
         local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
-        path = process_path(row.dwOwningPid)
-        base = os.path.basename(path)
-        if base.lower().endswith(".exe"):
-            base = base[:-4]
-        if base:
-            parts = Path(path).parts
-            if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in parts):
-                name = "Antigravity"
-            else:
-                name = {
-                    "codex": "Codex",
-                    "chrome": "Chrome",
-                    "msedge": "Edge",
-                    "firefox": "Firefox",
-                    "chatgpt": "ChatGPT",
-                    "antigravity": "Antigravity",
-                }.get(base.lower(), base[:80])
+        name = _normalize_win_app_name(process_path(row.dwOwningPid))
+        if name:
             apps[(local_ip, local_port)] = (name, "process")
+
+    for row in read_table(AF_INET6, MIB_TCP6ROW_OWNER_PID):
+        if row.dwState != MIB_TCP_STATE_ESTAB:
+            continue
+        remote_port = socket.ntohs(row.dwRemotePort & 0xFFFF)
+        if remote_port not in targets:
+            continue
+        remote_v6 = ipaddress.IPv6Address(bytes(row.ucRemoteAddr))
+        remote_norm = remote_v6.ipv4_mapped or remote_v6
+        if not remote_norm.is_loopback:
+            continue
+        local_v6 = ipaddress.IPv6Address(bytes(row.ucLocalAddr))
+        local_ip = str(local_v6.ipv4_mapped or local_v6)
+        local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+        name = _normalize_win_app_name(process_path(row.dwOwningPid))
+        if name:
+            apps[(local_ip, local_port)] = (name, "process")
+
     return apps
 
 
@@ -399,9 +436,9 @@ _RUN_NAME = "Ferry"
 
 def autostart_command():
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
+        return f'"{sys.executable}" --minimized'
     script = Path(__file__).resolve().with_name("ferry_win.py")
-    return f'"{sys.executable}" "{script}"'
+    return f'"{sys.executable}" "{script}" --minimized'
 
 
 def autostart_enabled():

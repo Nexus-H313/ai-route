@@ -265,6 +265,14 @@ class WindowsPlatformTest(unittest.TestCase):
         import win_updater
 
         with patch.object(platform_ops, "IS_WINDOWS", True):
+            self.assertIn("--minimized", platform_ops.autostart_command())
+            self.assertEqual(
+                platform_ops._normalize_win_app_name(r"C:\Users\u\AppData\Local\Programs\Antigravity\resources\language_server.exe"),
+                "Antigravity",
+            )
+            self.assertEqual(platform_ops._normalize_win_app_name(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), "Chrome")
+            self.assertEqual(platform_ops._normalize_win_app_name(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"), "Edge")
+
             self.assertTrue(win_updater.auto_check_enabled())
             self.assertTrue(win_updater.should_auto_check(now=1_700_000_000))
             win_updater._record_check(now=1_700_000_000)
@@ -388,6 +396,13 @@ class QtGuiSmokeTest(unittest.TestCase):
                     hdr = table.horizontalHeader()
                     for col in range(table.columnCount()):
                         self.assertNotEqual(hdr.sectionResizeMode(col), QHeaderView.ResizeMode.ResizeToContents)
+                # Session ending must release Windows proxy without raising.
+                with patch.object(qt_app.platform_ops, "IS_WINDOWS", True), \
+                        patch.object(win_proxy, "direct") as mock_direct, \
+                        patch.object(win_supervisor.get_supervisor(), "shutdown") as mock_shut:
+                    win.on_session_ending()
+                    mock_direct.assert_called_once_with()
+                    mock_shut.assert_called_once_with()
             finally:
                 win.timer.stop()
                 if win.tray is not None:
@@ -428,6 +443,29 @@ class WindowsRealIntegrationTest(unittest.TestCase):
         self.assertIn(win_proxy.status(), ("off", "on", "external"))
         apps = platform_ops.win_local_apps(8899)
         self.assertIsInstance(apps, dict)
+
+    def test_real_win_local_apps_detects_ipv6_loopback(self):
+        import socket
+        srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            srv.bind(("::1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            cli = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            try:
+                cli.connect(("::1", port))
+                conn, _ = srv.accept()
+                try:
+                    local_port = cli.getsockname()[1]
+                    apps = platform_ops.win_local_apps(port)
+                    self.assertIn(("::1", local_port), apps)
+                    self.assertEqual(apps[("::1", local_port)][1], "process")
+                finally:
+                    conn.close()
+            finally:
+                cli.close()
+        finally:
+            srv.close()
 
     def test_real_local_yaml_import_with_unicode(self):
         sample = Path(self.temp) / "sub.yaml"

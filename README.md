@@ -99,11 +99,19 @@ ferry gui
 
 ### Windows x86-64 (Windows 10 / 11)
 
-Extract `ferry-windows-x86_64.zip` and launch `Ferry\Ferry.exe` directly — no Python installation required. It bundles the PySide6 (Qt6) desktop UI, system tray, verified Mihomo &amp; sing-box cores, local QR image decoder, and automatic Windows system proxy takeover (optional autostart on login is available in **Settings**).
+- **Installer (Recommended)**: download `ferry-windows-x86_64-setup.exe` and double-click to install (per-user install to `%LOCALAPPDATA%\Programs\Ferry` with no UAC admin prompt, creates Start Menu and Desktop shortcuts, cleanly uninstallable from Windows Settings).
+- **Portable Zip**: extract `ferry-windows-x86_64.zip` and run `Ferry\Ferry.exe` directly — no Python installation required.
 
-1. Open **Subscriptions** (`订阅管理`) and add one or more Clash / Mihomo sources via URL, local YAML file, or QR code (image or webcam).
-2. Click **Start Proxy** (`启动代理`) in the header bar or tray menu. Ferry starts the local proxy (default `127.0.0.1:8899`, auto-picks and remembers a free port if occupied), takes over the GNOME system proxy, and begins background route selection.
-3. AI traffic routes through each service's own selector (`Gemini`, `Claude`, `GPT/Codex`), LAN & China mainland rules go direct, and general traffic follows Gemini by default (switchable to Claude or GPT/Codex anytime).
+The Windows edition bundles the PySide6 (Qt6) desktop UI, system tray (close-to-tray &amp; optional silent minimized autostart on login), verified Mihomo &amp; sing-box cores, local QR image decoder, Win32 Job Object child-process cleanup, automatic Windows proxy &amp; user `HTTP_PROXY`/`HTTPS_PROXY` sync (for Antigravity and CLI tools), and built-in SHA-256 verified auto-updates.
+
+> **Windows First-Run Notes:**
+> - Because binaries are currently unsigned, Windows SmartScreen may show *"Windows protected your PC"* on first launch — click **More info → Run anyway**.
+> - After enabling **Start Proxy** for the first time, restart any already-open **Antigravity** window or terminal so it picks up the synced `HTTP_PROXY`/`HTTPS_PROXY` user environment variables.
+> - User subscriptions and history persist in `%LOCALAPPDATA%\Ferry` across upgrades.
+
+1. Open **Subscriptions** (`订阅管理`) and add one or more Clash / Mihomo sources via URL, local YAML file, or QR code (image or Linux webcam).
+2. Click **Start Proxy** (`启动代理`) in the header bar or tray menu. Ferry starts the local proxy (default `127.0.0.1:8899`, auto-picks and remembers a free port if occupied), takes over the GNOME / Windows system proxy, and begins background route selection.
+3. AI traffic routes through each service's own selector (`Gemini`, `Claude`, `GPT/Codex`), LAN &amp; China mainland rules go direct, and general traffic follows Gemini by default (switchable to Claude or GPT/Codex anytime).
 
 See the [full Chinese user guide](outputs/ferry/使用说明.md) for CLI commands, supported protocols, dependencies, and detailed scoring rules.
 

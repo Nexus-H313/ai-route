@@ -5,7 +5,7 @@
 <h1 align="center">Ferry</h1>
 
 <p align="center">
-  <strong>专为 Gemini（Antigravity）、Claude 与 GPT（Codex）打造的 Linux 桌面 AI 线路优选与容灾代理。</strong><br>
+  <strong>专为 Gemini（Antigravity）、Claude 与 GPT（Codex）打造的 Linux &amp; Windows 桌面 AI 线路优选与容灾代理。</strong><br>
   双入口业务语义探测 · 内核级 TCP 重传淘汰 · Mihomo ↔ sing-box 双内核自动容灾热切换
 </p>
 
@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/Nexus-H313/ai-route/releases"><img src="https://img.shields.io/github/v/release/Nexus-H313/ai-route?style=flat-square" alt="Release"></a>
-  <img src="https://img.shields.io/badge/platform-Ubuntu%20Linux%20x86--64-E95420?style=flat-square" alt="Ubuntu Linux x86-64">
+  <img src="https://img.shields.io/badge/platform-Ubuntu%20Linux%20%7C%20Windows%20x86--64-E95420?style=flat-square" alt="Ubuntu Linux | Windows x86-64">
   <img src="https://img.shields.io/badge/cores-Mihomo%20%2B%20sing--box-0068D6?style=flat-square" alt="Mihomo + sing-box">
 </p>
 
@@ -96,10 +96,18 @@ ferry gui
 
 ### Windows x86-64（Windows 10 / 11）
 
-下载 `ferry-windows-x86_64.zip` 解压后直接双击运行 `Ferry\Ferry.exe`（免安装，内置 PySide6 桌面界面、系统托盘、Mihomo / sing-box 双内核、本地二维码图片识别与 Windows 系统代理接管；可在「设置」开启开机自启）。
+- **标准安装版（推荐）**：下载 `ferry-windows-x86_64-setup.exe` 直接双击安装（免管理员权限，默认安装到 `%LOCALAPPDATA%\Programs\Ferry`，自动创建桌面与开始菜单快捷方式，支持在 Windows「已安装的应用」中一键卸载）。
+- **便携绿色版**：下载 `ferry-windows-x86_64.zip` 解压后直接双击运行 `Ferry\Ferry.exe`。
 
-1. 打开「订阅管理」，自行选择 URL、本地 YAML 文件或二维码（图片识别 / 摄像头扫码）添加订阅。
-2. 点击窗口右上角或托盘菜单的「启动代理」，后台会按设置自动选线。全新 GNOME 桌面会自动接管系统代理，从收藏栏启动 Antigravity 即可使用。
+Windows 版内置 PySide6 桌面界面、系统托盘（关窗收起到托盘、支持开机静默自启）、Mihomo / sing-box 双内核、本地二维码图片识别、Win32 Job Object 防子进程残留、以及自动检测更新与 SHA-256 校验一键静默升级。
+
+> Windows 首次运行说明：
+> - 由于安装包暂未购买商业代码签名证书，Windows SmartScreen 可能会提示「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可。
+> - 点击「启动代理」后，Ferry 会同步接管 Windows 系统代理并写入用户级 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量；**已打开的 Antigravity 或命令行终端重启一次**即可走上 Ferry 代理。
+> - 订阅、统计与历史记录保存在 `%LOCALAPPDATA%\Ferry`，重装或升级不会丢失。
+
+1. 打开「订阅管理」，自行选择 URL、本地 YAML 文件或二维码（图片识别 / Linux 摄像头扫码）添加订阅。
+2. 点击窗口右上角或托盘菜单的「启动代理」，后台会按设置自动选线。Ubuntu GNOME 和 Windows 桌面均会自动接管系统代理，重启或启动 Antigravity 即可使用。
 3. 三种 AI 服务优先按各自线路分流，局域网和命中中国大陆规则的目标直连，其余流量默认跟随 Gemini，也可改选 GPT/Codex 或 Claude。首选端口为 `8899`，被占用时自动选择并记住备用端口。
 
 完整命令行用法、支持协议、系统依赖和选线规则见 [使用说明](outputs/ferry/使用说明.md)。

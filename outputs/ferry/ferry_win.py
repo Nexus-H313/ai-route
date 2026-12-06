@@ -83,11 +83,17 @@ def _uninstall_cleanup():
 
 
 def main():
-    if len(sys.argv) > 1:
-        if sys.argv[1] == "--smoke-test":
-            return _smoke_test(sys.argv[2] if len(sys.argv) > 2 else None)
-        if sys.argv[1] == "--uninstall-cleanup":
+    args = sys.argv[1:]
+    if args:
+        if args[0] == "--smoke-test":
+            return _smoke_test(args[1] if len(args) > 1 else None)
+        if args[0] == "--uninstall-cleanup":
             return _uninstall_cleanup()
+        if args == ["--minimized"]:
+            import platform_ops
+            import qt_app
+            platform_ops.enable_win_kill_on_close()
+            return qt_app.show(start_minimized=True)
         import route_tool
         return route_tool.main()
     import platform_ops

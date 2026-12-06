@@ -443,6 +443,13 @@ class FerryMainWindow(QMainWindow):
         if self.tray is not None:
             self.tray_power_act.setText(text)
             self.tray_power_act.setEnabled(sensitive)
+            if self.power_state == "running":
+                tip = f"{APP_NAME} · 运行中 (127.0.0.1:{subscription.proxy_port()})"
+            elif self.power_state in ("starting", "stopping"):
+                tip = f"{APP_NAME} · {text}"
+            else:
+                tip = f"{APP_NAME} · 已停止"
+            self.tray.setToolTip(tip)
 
     def toggle_power(self):
         if self.power_busy:
@@ -544,6 +551,23 @@ class FerryMainWindow(QMainWindow):
             win_supervisor.get_supervisor().shutdown()
         QApplication.quit()
 
+    def on_session_ending(self, _manager=None):
+        """Release Windows system proxy on OS shutdown/logoff without clearing saved power preference."""
+        self.quit_requested = True
+        self.timer.stop()
+        self.update_timer.stop()
+        if platform_ops.IS_WINDOWS:
+            try:
+                import win_proxy
+                win_proxy.direct()
+            except Exception:
+                pass
+            try:
+                import win_supervisor
+                win_supervisor.get_supervisor().shutdown()
+            except Exception:
+                pass
+
     def quit_ferry(self):
         self.quit_requested = True
         if not self.power_busy:
@@ -611,7 +635,7 @@ class FerryMainWindow(QMainWindow):
             self.settings_page.refresh()
 
 
-def show(argv=None):
+def show(argv=None, start_minimized=False):
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)
@@ -629,6 +653,7 @@ def show(argv=None):
     QLocalServer.removeServer(server_name)
     server = QLocalServer()
     win = FerryMainWindow()
+    app.commitDataRequest.connect(win.on_session_ending)
     if server.listen(server_name):
         def _on_peer():
             client = server.nextPendingConnection()
@@ -638,8 +663,9 @@ def show(argv=None):
             win.present_window()
         server.newConnection.connect(_on_peer)
         app.aboutToQuit.connect(server.close)
-    win.show()
-    win.present_window()
+    if not (start_minimized and win.tray is not None and win.tray.isVisible()):
+        win.show()
+        win.present_window()
     return app.exec()
 
 
