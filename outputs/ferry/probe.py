@@ -150,7 +150,9 @@ def _listeners(nodes, addresses, interface, binary):
     # The private temporary directory holds only core cache files. The actual
     # proxy definitions and per-scan listener password are kept in an anonymous fd.
     with contextlib.ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="ferry-"))
+        directory = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="ferry-", ignore_cleanup_errors=platform_ops.IS_WINDOWS)
+        )
         ports = {}
         token = secrets.token_hex(14)
         is_singbox = Path(binary).stem == "sing-box"
@@ -184,10 +186,12 @@ def _listeners(nodes, addresses, interface, binary):
                     else:
                         yaml.safe_dump(_mihomo_probes(nodes, addresses, ports, token, interface), output, allow_unicode=True)
                         args = [binary, "-d", directory, "-f", str(cfg_path)]
+        popen_extra = dict(platform_ops.popen_kwargs())
+        if pass_fds:
+            popen_extra["pass_fds"] = pass_fds
         proc = subprocess.Popen(args,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, pass_fds=pass_fds,
-                                **platform_ops.popen_kwargs())
+                                stderr=subprocess.DEVNULL, **popen_extra)
         def stop():
             if proc.poll() is None:
                 proc.terminate()

@@ -1,11 +1,15 @@
 """Cross-platform Windows backend, proxy, supervisor and PySide6 GUI tests."""
 import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -15,9 +19,10 @@ sys.path.insert(0, str(SRC))
 
 import core_runtime
 import platform_ops
+import pool_faults
+import probe
 import qr_import
 import route_tool
-import socket
 import storage
 import subscription as sub
 import subscription_parser
@@ -154,6 +159,7 @@ class WindowsPlatformTest(unittest.TestCase):
                 sub, "current_uplink", return_value={"interface": "WLAN", "dns": []}), patch.object(
                 sub, "core_args", return_value=["mihomo.exe", "-f", "cfg"]), patch.object(
                 sub, "wait_ready"), patch.object(
+                sup, "_wait_listener"), patch.object(
                 win_supervisor.subprocess, "Popen", return_value=fake_proc), patch.object(
                 sup, "_start_workers"):
             sub.save(doc)
@@ -287,6 +293,55 @@ class WindowsRealIntegrationTest(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             return sock.getsockname()[1]
 
+    def test_real_win_local_apps_resolves_current_python_process(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        port = srv.getsockname()[1]
+        cli = socket.create_connection(("127.0.0.1", port), timeout=2)
+        self.addCleanup(cli.close)
+        conn, _ = srv.accept()
+        self.addCleanup(conn.close)
+        local_port = cli.getsockname()[1]
+        apps = platform_ops.win_local_apps(port)
+        self.assertIn(("127.0.0.1", local_port), apps)
+        app_name, basis = apps[("127.0.0.1", local_port)]
+        self.assertEqual(basis, "process")
+        self.assertIn("python", app_name.lower())
+
+    def test_real_pool_faults_http_stream_on_windows(self):
+        secret = "win-test-secret"
+        event_line = json.dumps({
+            "type": "warning",
+            "payload": "[TCP] dial AI-ROUTE-GPT (match DomainSuffix/openai.com) 127.0.0.1:9000 --> api.openai.com:443 error: timeout",
+        }) + "\n"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get("Authorization") != f"Bearer {secret}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(event_line.encode("utf-8"))
+                self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        t = threading.Thread(target=server.handle_request, daemon=True)
+        t.start()
+        listener = pool_faults.FaultListener()
+        stop = threading.Event()
+        listener._follow_http({"port": server.server_port, "secret": secret}, stop)
+        t.join(timeout=3)
+        self.assertIn("openai", listener.pending)
+
     def _exercise_real_core(self, engine_name):
         doc = self._sample_doc()
         sub.save(doc)
@@ -303,12 +358,19 @@ class WindowsRealIntegrationTest(unittest.TestCase):
         with patch.object(sup, "_start_workers"):
             sup.start_proxy()
             self.assertEqual(sup.runtime_state(), "running")
+            active_port = sub.proxy_port()
             cfg = sub.api_get("/configs")
             self.assertIsInstance(cfg, dict)
             proxies = sub.api_get("/proxies").get("proxies", {})
             self.assertIn("AI-ROUTE", proxies)
-            with socket.create_connection(("127.0.0.1", port), timeout=2):
-                pass
+            # Verify live selector switching via loopback HTTP Bearer controller.
+            sub.api_put("/proxies/AI-ROUTE", {"name": "JP-实测"})
+            self.assertEqual(sub.api_get("/proxies/AI-ROUTE").get("now"), "JP-实测")
+            # Verify live client TCP connection to mixed port and Windows iphlpapi attribution.
+            with socket.create_connection(("127.0.0.1", active_port), timeout=2) as sock:
+                local_port = sock.getsockname()[1]
+                apps = platform_ops.win_local_apps(active_port)
+                self.assertIn(("127.0.0.1", local_port), apps)
             sup.stop_proxy()
             self.assertEqual(sup.runtime_state(), "stopped")
 
@@ -317,6 +379,21 @@ class WindowsRealIntegrationTest(unittest.TestCase):
 
     def test_real_singbox_exe_check_and_live_http_controller(self):
         self._exercise_real_core("sing-box")
+
+    def test_real_probe_listeners_mihomo_and_singbox(self):
+        uplink = sub.current_uplink()
+        nodes = {
+            "HK-探测": {"name": "HK-探测", "type": "http", "server": "198.51.100.20", "port": 8080},
+        }
+        addresses = {"198.51.100.20": "198.51.100.20"}
+        for engine_name in ("mihomo", "sing-box"):
+            binary = core_runtime.binary(engine_name)
+            with probe._listeners(nodes, addresses, uplink["interface"], binary) as (ports, token, pid):
+                self.assertIn("HK-探测", ports)
+                self.assertTrue(token)
+                self.assertGreater(pid, 0)
+                with socket.create_connection(("127.0.0.1", ports["HK-探测"]), timeout=2):
+                    pass
 
 
 if __name__ == "__main__":

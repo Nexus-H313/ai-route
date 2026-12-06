@@ -17,8 +17,11 @@ def _smoke_test(report_path=None):
             pass
 
     try:
+        import core_runtime
         import platform_ops
+        import qr_import
         import qt_app
+        import subprocess
         from PySide6.QtWidgets import QApplication
 
         res = platform_ops.resource_dir()
@@ -34,6 +37,14 @@ def _smoke_test(report_path=None):
         missing = [rel for rel in required if not (res / rel).is_file()]
         if missing:
             raise RuntimeError(f"Missing bundled files in {res}: {missing}")
+
+        # Verify frozen runtime executables actually run from the PyInstaller bundle.
+        subprocess.run([core_runtime.binary("mihomo"), "-v"], check=True, timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **platform_ops.popen_kwargs())
+        subprocess.run([core_runtime.binary("sing-box"), "version"], check=True, timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **platform_ops.popen_kwargs())
+        if qr_import.decode_pixels(32, 32, 4, 32 * 4, b"\xff" * (32 * 32 * 4)) is not None:
+            raise RuntimeError("qr-decode.exe returned unexpected payload for blank buffer")
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication.instance() or QApplication([])

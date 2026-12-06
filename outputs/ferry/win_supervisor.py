@@ -1,6 +1,7 @@
 """Single-process background supervisor for Windows (replaces systemd user units)."""
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,19 @@ class Supervisor:
         self._config_path = path
         return True
 
+    def _wait_listener(self, port, timeout=6.0):
+        """Ensure the mixed proxy TCP listener is actually accepting connections."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                raise control.ControlError("本地代理内核意外退出。")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                    return
+            except OSError:
+                time.sleep(0.1)
+        raise control.ControlError(f"独立代理端口 127.0.0.1:{port} 监听超时。")
+
     def start_proxy(self):
         with self._lock:
             self._state = "starting"
@@ -98,6 +112,7 @@ class Supervisor:
                     self._state = "stopped"
                     return
                 subscription.wait_ready()
+                self._wait_listener(subscription.proxy_port())
                 self._state = "running"
             except BaseException:
                 self._terminate_proc()

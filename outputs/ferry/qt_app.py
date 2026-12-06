@@ -167,7 +167,8 @@ class FerryMainWindow(QMainWindow):
             return
         tray = QSystemTrayIcon(app_icon(), self)
         tray.setToolTip(APP_NAME)
-        menu = QMenu()
+        menu = QMenu(self)
+        self.tray_menu = menu
         open_act = QAction("打开 Ferry", self)
         open_act.triggered.connect(self.present_window)
         self.tray_power_act = QAction("启动代理", self)
@@ -305,6 +306,9 @@ class FerryMainWindow(QMainWindow):
                 if start:
                     self.change_power(False)
                 else:
+                    if platform_ops.IS_WINDOWS:
+                        import win_supervisor
+                        win_supervisor.get_supervisor().shutdown()
                     QApplication.quit()
 
         self.bridge.run(run, done)
@@ -330,6 +334,10 @@ class FerryMainWindow(QMainWindow):
         if not self.quit_requested and self.tray is not None and self.tray.isVisible():
             event.ignore()
             self.hide()
+            return
+        if not self.quit_requested:
+            event.ignore()
+            self.quit_ferry()
             return
         event.accept()
 
