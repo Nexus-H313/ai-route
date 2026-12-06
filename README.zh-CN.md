@@ -85,7 +85,7 @@
 
 ### Linux x86-64（Ubuntu / Debian 桌面）
 
-- **`.deb` 安装包（Ubuntu / Debian 推荐）**：自动拉齐 GTK3 / Python 全部系统依赖，开箱即用：
+- **`.deb` 安装包（Ubuntu / Debian 推荐）**：自动拉齐 GTK3 / Python 全部系统依赖，支持界面内非打扰小红点检测更新并通过系统授权框（`pkexec`）SHA-256 校验一键升级：
 
 ```sh
 sudo apt install ./ferry-linux-x86_64.deb

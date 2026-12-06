@@ -170,7 +170,7 @@ def main(routes):
                     print("当前为系统安装版，请前往 Release 页面下载新版 .deb 升级。")
                 return 0
             archive = linux_updater.download_and_verify(info)
-            linux_updater.apply_tarball_update(archive)
+            linux_updater.apply_update(info, archive)
             print(f"已升级到 v{info['latest']}。")
             return 0
         except linux_updater.UpdateError as err:

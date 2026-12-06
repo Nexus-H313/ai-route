@@ -164,6 +164,74 @@ class LinuxUpdaterTests(unittest.TestCase):
             self.assertFalse(linux_updater.should_auto_check(now=100000 + 3600))
             self.assertTrue(linux_updater.should_auto_check(now=100000 + win_updater.AUTO_INTERVAL_SECONDS))
 
+    def test_deb_mode_check_download_and_pkexec_apply_and_cancel(self):
+        deb_bytes = b"!<arch>\nfake-deb-payload"
+        digest = hashlib.sha256(deb_bytes).hexdigest()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                if self.path == "/latest":
+                    body = json.dumps({
+                        "tag_name": "v9.9.9",
+                        "html_url": "https://example.test/releases/v9.9.9",
+                        "body": "deb update notes",
+                        "assets": [
+                            {"name": linux_updater.DEB_ASSET, "size": len(deb_bytes),
+                             "browser_download_url": base + "/deb"},
+                            {"name": linux_updater.CHECKSUM_ASSET,
+                             "browser_download_url": base + "/sums"},
+                        ],
+                    }).encode("utf-8")
+                elif self.path == "/sums":
+                    body = f"{digest}  {linux_updater.DEB_ASSET}\n".encode("utf-8")
+                elif self.path == "/deb":
+                    body = deb_bytes
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        with patch.object(linux_updater, "is_deb_managed", return_value=True), \
+                patch.object(linux_updater, "LATEST_API", f"http://127.0.0.1:{srv.server_port}/latest"):
+            info = linux_updater.check_for_update(current="0.4.5", record=False)
+        self.assertTrue(info["deb_managed"])
+        self.assertTrue(info["can_self_update"])
+        deb_path = linux_updater.download_and_verify(info, dest_dir=Path(self.temp.name) / "deb-dl")
+        self.assertEqual(deb_path.name, linux_updater.DEB_ASSET)
+        self.assertEqual(deb_path.stat().st_mode & 0o777, 0o644)
+
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(linux_updater.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                patch.object(linux_updater.os, "geteuid", return_value=1000), \
+                patch.object(linux_updater.subprocess, "run", side_effect=fake_run):
+            self.assertTrue(linux_updater.apply_update(info, deb_path))
+        self.assertEqual(calls[0], ["/usr/bin/pkexec", "/usr/bin/apt-get", "install", "-y", str(deb_path.resolve())])
+        self.assertIn(["systemctl", "--user", "daemon-reload"], calls)
+
+        cancel_res = subprocess.CompletedProcess([], 126, "", "dismissed")
+        with patch.object(linux_updater.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                patch.object(linux_updater.os, "geteuid", return_value=1000), \
+                patch.object(linux_updater.subprocess, "run", return_value=cancel_res):
+            with self.assertRaises(linux_updater.UpdateCancelled):
+                linux_updater.apply_deb_update(deb_path)
+
 
 @unittest.skipIf(platform_ops.IS_WINDOWS, "Linux-only KDE proxy tests")
 class KdeProxyTests(unittest.TestCase):
@@ -293,6 +361,8 @@ class LinuxUpdateBadgeUiTests(unittest.TestCase):
         indicator.props.connected = True
         with patch.object(tray, "indicator_backend", return_value=backend):
             tray.attach(win)
+        passed_icon = backend.Indicator.new.call_args.args[1]
+        self.assertTrue(passed_icon.endswith("ferry.png"))
         menu = indicator.set_menu.call_args.args[0]
         self.assertEqual(len(menu.get_children()), 3)
 

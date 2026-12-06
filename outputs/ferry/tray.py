@@ -25,10 +25,12 @@ def attach(window):
     if backend is None:
         window.connect("delete-event", window.quit_ferry)
         return
-    application = window.get_application()
-    icon = application.get_application_id()
-    if not icon or not Gtk.IconTheme.get_default().has_icon(icon):
-        icon = str(Path(__file__).with_name("ferry.png").resolve())
+    icon_file = Path(__file__).with_name("ferry.png").resolve()
+    if icon_file.is_file():
+        icon = str(icon_file)
+    else:
+        application = window.get_application()
+        icon = application.get_application_id() or "ferry"
     indicator = backend.Indicator.new("ferry", icon, backend.IndicatorCategory.APPLICATION_STATUS)
     indicator.set_title(window.get_title())
     menu = Gtk.Menu()

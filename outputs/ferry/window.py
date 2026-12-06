@@ -407,9 +407,12 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
 
         headline = styled(label(f"Ferry v{info['current']}  →  v{info['latest']}"), "route-title")
         body.pack_start(headline, False, False, 0)
-        sub_txt = ("点击「立即升级」将通过 SHA-256 校验自动升级（无需 sudo，后台代理不中断）。"
-                   if info.get("can_self_update")
-                   else "当前为系统级安装包，请前往 Release 页面下载新版 .deb 手动升级。")
+        if info.get("can_self_update") and info.get("deb_managed"):
+            sub_txt = "点击「立即升级」将下载新版 .deb 并做 SHA-256 校验，通过系统密码授权后自动完成升级。"
+        elif info.get("can_self_update"):
+            sub_txt = "点击「立即升级」将通过 SHA-256 校验自动升级（无需 sudo，后台代理不中断）。"
+        else:
+            sub_txt = "请前往 Release 页面手动下载安装包升级。"
         body.pack_start(styled(label(sub_txt), "route-kicker"), False, False, 0)
 
         scroll = styled(Gtk.ScrolledWindow(), "update-notes-box")
@@ -522,7 +525,7 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
                         archive = linux_updater.download_and_verify(
                             info, on_progress=on_progress, cancel_event=cancel_event
                         )
-                        linux_updater.apply_tarball_update(archive, on_progress=on_progress)
+                        linux_updater.apply_update(info, archive, on_progress=on_progress)
                         GLib.idle_add(done_cb, True, None)
                     except Exception as err:
                         GLib.idle_add(done_cb, False, err)

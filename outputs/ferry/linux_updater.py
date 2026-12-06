@@ -78,8 +78,10 @@ def check_for_update(current=None, record=True):
     deb_asset = assets.get(DEB_ASSET) or {}
     checksum_asset = assets.get(CHECKSUM_ASSET) or {}
     tar_url = str(tar_asset.get("browser_download_url") or "")
+    deb_url = str(deb_asset.get("browser_download_url") or "")
     checksum_url = str(checksum_asset.get("browser_download_url") or "")
     deb_managed = is_deb_managed()
+    can_self_update = bool((deb_url if deb_managed else tar_url) and checksum_url)
     return {
         "current": cur,
         "latest": latest,
@@ -89,40 +91,49 @@ def check_for_update(current=None, record=True):
         "notes": str(payload.get("body") or "").strip(),
         "tarball_url": tar_url,
         "tarball_size": int(tar_asset.get("size") or 0),
-        "deb_url": str(deb_asset.get("browser_download_url") or ""),
+        "deb_url": deb_url,
+        "deb_size": int(deb_asset.get("size") or 0),
         "checksum_url": checksum_url,
         "deb_managed": deb_managed,
-        "can_self_update": (not deb_managed) and bool(tar_url and checksum_url),
+        "can_self_update": can_self_update,
     }
 
 
 def download_and_verify(info, on_progress=None, cancel_event=None, dest_dir=None):
-    """Download the Linux tar.gz release and verify its SHA-256 against SHA256SUMS.txt."""
-    tar_url = info.get("tarball_url") or ""
+    """Download the matching Linux release asset (.deb or .tar.gz) and verify its SHA-256."""
+    use_deb = bool(info.get("deb_managed"))
+    asset_name = DEB_ASSET if use_deb else TARBALL_ASSET
+    asset_url = (info.get("deb_url") if use_deb else info.get("tarball_url")) or ""
+    asset_size = int((info.get("deb_size") if use_deb else info.get("tarball_size")) or 0)
     checksum_url = info.get("checksum_url") or ""
-    if not tar_url or not checksum_url:
-        raise UpdateError("该版本未提供 Linux 安装包或 SHA-256 校验文件，请前往 Release 页面手动下载。")
+    if not asset_url or not checksum_url:
+        raise UpdateError(f"该版本未提供 {asset_name} 或 SHA-256 校验文件，请前往 Release 页面手动下载。")
 
     if on_progress:
         on_progress("正在获取校验文件…", 0, 0)
     with win_updater._urlopen(checksum_url, timeout=20) as resp:
         checksum_text = resp.read().decode("utf-8", errors="replace")
     sums = parse_checksums(checksum_text)
-    expected = sums.get(TARBALL_ASSET)
+    expected = sums.get(asset_name)
     if not expected:
-        raise UpdateError(f"SHA256SUMS.txt 中缺少 {TARBALL_ASSET} 的校验记录，已取消自动升级。")
+        raise UpdateError(f"SHA256SUMS.txt 中缺少 {asset_name} 的校验记录，已取消自动升级。")
 
     tag = re.sub(r"[^0-9A-Za-z._-]+", "_", str(info.get("tag") or info.get("latest") or "latest"))
     out_dir = Path(dest_dir) if dest_dir else (Path(tempfile.gettempdir()) / f"ferry-update-{tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    part_path = out_dir / f"{TARBALL_ASSET}.part"
-    final_path = out_dir / TARBALL_ASSET
+    if use_deb:
+        try:
+            os.chmod(out_dir, 0o755)
+        except OSError:
+            pass
+    part_path = out_dir / f"{asset_name}.part"
+    final_path = out_dir / asset_name
 
     hasher = hashlib.sha256()
     downloaded = 0
-    total = int(info.get("tarball_size") or 0)
+    total = asset_size
     try:
-        with win_updater._urlopen(tar_url, timeout=30) as resp, open(part_path, "wb") as handle:
+        with win_updater._urlopen(asset_url, timeout=30) as resp, open(part_path, "wb") as handle:
             hdr_len = resp.headers.get("Content-Length")
             if hdr_len and hdr_len.isdigit():
                 total = int(hdr_len)
@@ -144,6 +155,11 @@ def download_and_verify(info, on_progress=None, cancel_event=None, dest_dir=None
         actual = hasher.hexdigest().lower()
         if actual != expected:
             raise UpdateError("更新包 SHA-256 校验未通过，文件可能损坏或被篡改，已拦截安装。")
+        if use_deb:
+            try:
+                os.chmod(part_path, 0o644)
+            except OSError:
+                pass
         os.replace(part_path, final_path)
     except BaseException:
         try:
@@ -211,6 +227,51 @@ def apply_tarball_update(archive_path, on_progress=None):
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return True
+
+
+def apply_deb_update(deb_path, on_progress=None):
+    """Install a SHA-256 verified .deb via polkit pkexec (or sudo in TTY) and reload user units."""
+    if platform_ops.IS_WINDOWS:
+        raise UpdateError("仅支持 Linux 平台执行 .deb 升级。")
+    path = Path(deb_path).resolve()
+    if not path.is_file() or path.suffix != ".deb":
+        raise UpdateError("找不到已校验的 .deb 安装包。")
+    apt_bin = shutil.which("apt-get") or "/usr/bin/apt-get"
+    pkexec = shutil.which("pkexec")
+    sudo = shutil.which("sudo")
+    if os.geteuid() == 0:
+        cmd = [apt_bin, "install", "-y", str(path)]
+    elif pkexec:
+        cmd = [pkexec, apt_bin, "install", "-y", str(path)]
+    elif sudo and sys.stdin.isatty():
+        cmd = [sudo, apt_bin, "install", "-y", str(path)]
+    else:
+        raise UpdateError("未找到 pkexec 提权工具，请手动执行 `sudo apt install " + str(path) + "`。")
+    if on_progress:
+        on_progress("等待系统授权并安装 .deb…", 0, 0)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if result.returncode in (126, 127) and pkexec and cmd[0] == pkexec:
+        raise UpdateCancelled("已取消管理员授权。")
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        tail = detail[-1] if detail else f"退出码 {result.returncode}"
+        raise UpdateError(f".deb 安装失败：{tail}")
+    for args in (
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "try-restart", "ferry-proxy.service", "ferry-watch.service", "ferry-dial.service"],
+    ):
+        try:
+            subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return True
+
+
+def apply_update(info, archive_path, on_progress=None):
+    """Dispatch upgrade to .deb installer or user-space tar.gz installer."""
+    if info.get("deb_managed"):
+        return apply_deb_update(archive_path, on_progress=on_progress)
+    return apply_tarball_update(archive_path, on_progress=on_progress)
 
 
 def relaunch_gui():

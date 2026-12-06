@@ -88,7 +88,7 @@ Download the release archive for your platform from [Releases](https://github.co
 
 ### Linux x86-64 (Ubuntu / Debian Desktop)
 
-- **`.deb` Package (Recommended for Ubuntu / Debian)**: automatically resolves all GTK3/Python dependencies and registers desktop &amp; user `systemd` integration:
+- **`.deb` Package (Recommended for Ubuntu / Debian)**: automatically resolves all GTK3/Python dependencies, registers desktop &amp; user `systemd` integration, and supports SHA-256 verified one-click upgrades via system polkit (`pkexec`):
 
 ```sh
 sudo apt install ./ferry-linux-x86_64.deb
