@@ -224,6 +224,23 @@ class WindowsPlatformTest(unittest.TestCase):
         finally:
             sup._lock.release()
 
+    def test_uninstall_cleanup_releases_proxy_and_autostart(self):
+        import ferry_win
+        with patch.object(win_proxy, "direct") as mock_direct, patch.object(
+                platform_ops, "set_autostart") as mock_auto:
+            self.assertEqual(ferry_win._uninstall_cleanup(), 0)
+            mock_direct.assert_called_once_with()
+            mock_auto.assert_called_once_with(False)
+
+    def test_inno_setup_script_has_utf8_bom_and_user_install_flags(self):
+        iss = SRC / "ferry_win.iss"
+        raw = iss.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "ferry_win.iss must start with UTF-8 BOM for Inno Setup 6")
+        text = raw.decode("utf-8-sig")
+        self.assertIn("PrivilegesRequired=lowest", text)
+        self.assertIn("--uninstall-cleanup", text)
+        self.assertIn("CurUninstallStepChanged", text)
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is not installed in this Python environment")
 class QtGuiSmokeTest(unittest.TestCase):

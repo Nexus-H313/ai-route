@@ -23,6 +23,7 @@
 !/outputs/ferry/*.sh
 !/outputs/ferry/*.css
 !/outputs/ferry/*.spec
+!/outputs/ferry/*.iss
 !/outputs/ferry/requirements-qt.txt
 !/outputs/ferry/*.service
 !/outputs/ferry/*.timer

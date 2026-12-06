@@ -66,10 +66,28 @@ def _smoke_test(report_path=None):
         return 1
 
 
+def _uninstall_cleanup():
+    """Release Ferry-owned Windows proxy settings and autostart entry before uninstall."""
+    import platform_ops
+    import win_proxy
+
+    try:
+        win_proxy.direct()
+    except Exception:
+        pass
+    try:
+        platform_ops.set_autostart(False)
+    except Exception:
+        pass
+    return 0
+
+
 def main():
     if len(sys.argv) > 1:
         if sys.argv[1] == "--smoke-test":
             return _smoke_test(sys.argv[2] if len(sys.argv) > 2 else None)
+        if sys.argv[1] == "--uninstall-cleanup":
+            return _uninstall_cleanup()
         import route_tool
         return route_tool.main()
     import qt_app

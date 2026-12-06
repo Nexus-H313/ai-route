@@ -180,11 +180,54 @@ jobs:
           if ($proc.ExitCode -ne 0) { throw "Packaged Ferry.exe smoke test failed with exit code $($proc.ExitCode)" }
           Compress-Archive -Path "dist/Ferry" -DestinationPath "ferry-windows-x86_64.zip" -Force
 
-      - name: Upload Windows artifact
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup ISCC.exe not found" }
+
+          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "0.4.0-dev" }
+          $appVersion = $rawTag.TrimStart("v")
+          $srcDir = (Resolve-Path "dist/Ferry").Path
+          $outDir = $PWD.Path
+          $isccArgs = @(
+            "/DMyAppVersion=$appVersion",
+            "/DMySourceDir=$srcDir",
+            "/DMyOutputDir=$outDir",
+            "/DMyOutputBaseFilename=ferry-windows-x86_64-setup"
+          )
+          $zhIsl = Join-Path (Split-Path $iscc) "Languages\ChineseSimplified.isl"
+          if (Test-Path $zhIsl) {
+            $isccArgs += "/DUseChinese"
+          }
+          $isccArgs += (Resolve-Path "outputs/ferry/ferry_win.iss").Path
+          & $iscc @isccArgs
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "ferry-windows-x86_64-setup.exe")) { throw "Installer exe not produced" }
+          Get-Item "ferry-windows-x86_64-setup.exe" | Select-Object Name, Length
+
+      - name: Upload Windows portable zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: ferry-windows-x86_64
           path: ferry-windows-x86_64.zip
+
+      - name: Upload Windows setup installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferry-windows-x86_64-setup
+          path: ferry-windows-x86_64-setup.exe
 
   publish:
     needs: [build-linux, build-windows]
@@ -196,10 +239,15 @@ jobs:
         with:
           name: ferry-linux-x86_64
 
-      - name: Download Windows artifact
+      - name: Download Windows portable artifact
         uses: actions/download-artifact@v4
         with:
           name: ferry-windows-x86_64
+
+      - name: Download Windows setup installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ferry-windows-x86_64-setup
 
       - name: Publish GitHub Release
         env:
@@ -209,11 +257,11 @@ jobs:
         run: |
           set -eu
           tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          sha256sum ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip > SHA256SUMS.txt
+          sha256sum ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          notes=$(printf 'Ferry 桌面安装包（Linux x86-64 与 Windows x86-64），内置经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n- **Linux (Ubuntu)**：解压 `ferry-linux-x86_64.tar.gz` 后运行 `cd ferry && ./install.sh`，从应用菜单启动 **Ferry** 或执行 `ferry gui`（旧版 `gemini-route` 数据会自动迁移）。\n- **Windows 10/11**：解压 `ferry-windows-x86_64.zip`，直接双击运行 `Ferry\\Ferry.exe`（内置 PySide6 桌面界面、系统托盘与 Windows 系统代理接管）。')
+          notes=$(printf 'Ferry 桌面安装包（Linux x86-64 与 Windows x86-64），内置经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n- **Windows 10/11 安装版（推荐）**：下载 `ferry-windows-x86_64-setup.exe` 双击直接安装（免管理员权限，自动创建桌面与开始菜单快捷方式，可在系统设置中一键卸载）。\n- **Windows 10/11 便携绿色版**：下载 `ferry-windows-x86_64.zip` 解压后直接双击运行 `Ferry\\Ferry.exe`。\n- **Linux (Ubuntu)**：解压 `ferry-linux-x86_64.tar.gz` 后运行 `cd ferry && ./install.sh`，从应用菜单启动 **Ferry** 或执行 `ferry gui`（旧版 `gemini-route` 数据会自动迁移）。')
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$tag" ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
           else
             extra=""
             case "$tag" in
@@ -221,6 +269,7 @@ jobs:
             esac
             gh release create "$tag" \
               ferry-linux-x86_64.tar.gz \
+              ferry-windows-x86_64-setup.exe \
               ferry-windows-x86_64.zip \
               SHA256SUMS.txt \
               --repo "$GITHUB_REPOSITORY" \
