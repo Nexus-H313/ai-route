@@ -1,8 +1,9 @@
-"""Keep the GNOME desktop and user-session proxy in sync with Ferry."""
+"""Keep the GNOME / KDE desktop and user-session proxy in sync with Ferry."""
 from contextlib import contextmanager
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -13,6 +14,7 @@ from control import ControlError
 
 BACKUP = "desktop-proxy.json"
 PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+KDE_BYPASS = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 
 def target():
@@ -22,6 +24,74 @@ def target():
         values[proto + "/host"] = "127.0.0.1"
         values[proto + "/port"] = port
     return values
+
+
+def kde_target():
+    port = subscription.proxy_port()
+    http_addr = f"http://127.0.0.1:{port}"
+    return {
+        "ProxyType": "1",
+        "httpProxy": http_addr,
+        "httpsProxy": http_addr,
+        "ftpProxy": http_addr,
+        "socksProxy": f"socks://127.0.0.1:{port}",
+        "NoProxyFor": KDE_BYPASS,
+    }
+
+
+def kde_tools():
+    for suffix in ("6", "5"):
+        reader = shutil.which(f"kreadconfig{suffix}")
+        writer = shutil.which(f"kwriteconfig{suffix}")
+        if reader and writer:
+            return reader, writer
+    return None, None
+
+
+class KdeDesktop:
+    """KDE Plasma proxy backend backed by kioslaverc via kreadconfig/kwriteconfig."""
+
+    def __init__(self, reader=None, writer=None):
+        found_reader, found_writer = kde_tools()
+        self.reader = reader or found_reader
+        self.writer = writer or found_writer
+        if not self.reader or not self.writer:
+            raise ControlError("当前 KDE 环境缺少 kreadconfig / kwriteconfig 工具。")
+
+    def read(self, names, *, user=False):
+        values = {}
+        for key in names:
+            try:
+                res = subprocess.run(
+                    [self.reader, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key],
+                    check=True, capture_output=True, text=True, timeout=4,
+                )
+            except (OSError, subprocess.SubprocessError) as err:
+                raise ControlError("无法读取 KDE 系统代理设置。") from err
+            values[key] = res.stdout.strip()
+        return values
+
+    def apply(self, values):
+        for key, value in values.items():
+            args = [self.writer, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key]
+            if value is None:
+                args.append("--delete")
+            else:
+                args.append(str(value))
+            try:
+                subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4)
+            except (OSError, subprocess.SubprocessError) as err:
+                raise ControlError("无法写入 KDE 系统代理设置。") from err
+        dbus_send = shutil.which("dbus-send")
+        if dbus_send:
+            try:
+                subprocess.run(
+                    [dbus_send, "--type=signal", "/KIO/Scheduler",
+                     "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
 
 
 class Desktop:
@@ -79,6 +149,8 @@ def status():
     saved = backup()
     if not saved:
         return "off"
+    if saved.get("backend") == "kde":
+        return "on" if KdeDesktop().read(saved["applied"]) == saved["applied"] else "external"
     return "on" if Desktop().read(saved["applied"]) == saved["applied"] else "external"
 
 
@@ -91,6 +163,15 @@ def gnome_session():
     return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                          "NameHasOwner", GLib.Variant("(s)", ("org.gnome.Shell",)), None,
                          Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+
+
+def kde_session():
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    tokens = [part.strip().lower() for part in desktop.split(":") if part.strip()]
+    if not any(tok in ("kde", "plasma") for tok in tokens):
+        return False
+    reader, writer = kde_tools()
+    return bool(reader and writer)
 
 
 @contextmanager
@@ -111,11 +192,31 @@ def session_environment(address):
 
 
 def claim(*, refresh_environment=True):
-    if not gnome_session():
+    use_gnome = gnome_session()
+    use_kde = (not use_gnome) and kde_session()
+    if not use_gnome and not use_kde:
         return ""
     with desktop_lock():
         if subscription.stopped() or not subscription.enabled():
             return ""
+        if use_kde:
+            desk = KdeDesktop()
+            desired = kde_target()
+            saved = backup()
+            owned = (saved is not None and saved.get("backend") == "kde"
+                     and saved["applied"] == desired)
+            current = desk.read(desired)
+            if owned and current == desired and not refresh_environment:
+                return "系统代理已由 Ferry 接管。"
+            subscription.wait_ready()
+            if not owned:
+                subscription.write_private(BACKUP, {"backend": "kde", "applied": desired})
+            if current != desired:
+                desk.apply(desired)
+                if desk.read(desired) != desired:
+                    raise ControlError("KDE 桌面未确认系统代理变更。")
+            session_environment(f"http://127.0.0.1:{subscription.proxy_port()}")
+            return "系统代理已由 Ferry 接管。"
         desk = Desktop()
         desired = target()
         saved = backup()
@@ -136,7 +237,17 @@ def claim(*, refresh_environment=True):
 
 def direct(*, force=False):
     with desktop_lock():
-        if not backup() and not (force and gnome_session()):
+        saved = backup()
+        is_kde = (saved is not None and saved.get("backend") == "kde") or (saved is None and force and kde_session())
+        if is_kde:
+            desk = KdeDesktop()
+            desk.apply({"ProxyType": "0"})
+            if desk.read(["ProxyType"])["ProxyType"] != "0":
+                raise ControlError("KDE 桌面尚未切换为直连。")
+            session_environment("")
+            (subscription.directory() / BACKUP).unlink(missing_ok=True)
+            return "系统代理已关闭，使用原始网络。"
+        if not saved and not (force and gnome_session()):
             return ""
         desk = Desktop()
         desk.apply({"mode": "none"})

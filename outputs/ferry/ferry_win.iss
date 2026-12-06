@@ -85,7 +85,18 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExePath: string;
+  ResultCode: Integer;
 begin
+  if not ShouldRelaunchAfterSilent() then
+  begin
+    ExePath := ExpandConstant('{app}\Ferry.exe');
+    if FileExists(ExePath) then
+    begin
+      Exec(ExePath, '--release-proxy', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+  end;
   StopFerryProcesses(ExpandConstant('{app}'));
   Result := '';
 end;

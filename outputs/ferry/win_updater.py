@@ -22,7 +22,7 @@ LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 SETUP_ASSET = "ferry-windows-x86_64-setup.exe"
 CHECKSUM_ASSET = "SHA256SUMS.txt"
-FALLBACK_VERSION = "0.4.1"
+FALLBACK_VERSION = "0.4.5"
 AUTO_INTERVAL_SECONDS = 12 * 3600
 STATE_FILE = "update-check.json"
 

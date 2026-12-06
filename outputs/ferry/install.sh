@@ -1,6 +1,29 @@
 #!/bin/sh
 set -eu
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+# Preflight dependency checks with actionable remediation instructions.
+missing_pkgs=""
+if [ ! -x /usr/bin/python3 ]; then
+    missing_pkgs="$missing_pkgs python3"
+else
+    /usr/bin/python3 -c "import yaml" >/dev/null 2>&1 || missing_pkgs="$missing_pkgs python3-yaml"
+    /usr/bin/python3 -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk" >/dev/null 2>&1 || missing_pkgs="$missing_pkgs python3-gi gir1.2-gtk-3.0"
+fi
+command -v curl >/dev/null 2>&1 || missing_pkgs="$missing_pkgs curl"
+command -v ss >/dev/null 2>&1 || missing_pkgs="$missing_pkgs iproute2"
+command -v ip >/dev/null 2>&1 || missing_pkgs="$missing_pkgs iproute2"
+if [ -n "$missing_pkgs" ]; then
+    dedup=$(printf '%s\n' $missing_pkgs | awk '!seen[$0]++' | tr '\n' ' ')
+    printf '缺少运行 Ferry 所需的系统依赖：%s\n' "$dedup" >&2
+    printf 'Ubuntu / Debian 可先执行：\n  sudo apt update && sudo apt install -y %sgir1.2-ayatanaappindicator3-0.1\n' "$dedup" >&2
+    exit 1
+fi
+if ! /usr/bin/python3 -c "import gi; gi.require_version('AyatanaAppIndicator3', '0.1')" >/dev/null 2>&1 \
+        && ! /usr/bin/python3 -c "import gi; gi.require_version('AppIndicator3', '0.1')" >/dev/null 2>&1; then
+    printf '提示：未检测到系统托盘组件（gir1.2-ayatanaappindicator3-0.1），Ferry 仍可正常运行，但关闭窗口将直接退出。\n' >&2
+fi
+
 app="$HOME/.local/share/ferry"
 legacy_app="$HOME/.local/share/gemini-route"
 bin="$HOME/.local/bin"
@@ -48,10 +71,16 @@ for core in mihomo sing-box qr-decode; do
     mv -f "$core_tmp" "$app/runtime/$core"
 done
 install -m 644 "$src/runtime/LICENSE" "$src/runtime/LICENSE-sing-box" "$src/runtime/LICENSE-quirc" "$src/runtime/SHA256SUMS" "$src/runtime/来源.md" "$app/runtime/"
-for module in route_tool.py storage.py core_recovery.py cli.py power.py control.py probe.py ranking.py targets.py window.py ui_widgets.py window_actions.py tray.py detail_view.py appearance.py management_view.py home_view.py settings_view.py claude_checks.py browser_check.py coffee_check.py model_faults.py subscription.py subscription_parser.py desktop_routes.py desktop_client.py system_proxy.py qr_import.py singbox.py core_runtime.py pool_faults.py connections_view.py connection_history.py subscription_stats.py subscription_stats_view.py platform_ops.py win_proxy.py win_supervisor.py win_updater.py ferry_win.py qt_theme.py qt_widgets.py qt_views.py qt_app.py; do
+for module in route_tool.py storage.py core_recovery.py cli.py power.py control.py probe.py ranking.py targets.py window.py ui_widgets.py window_actions.py tray.py detail_view.py appearance.py management_view.py home_view.py settings_view.py claude_checks.py browser_check.py coffee_check.py model_faults.py subscription.py subscription_parser.py desktop_routes.py desktop_client.py system_proxy.py qr_import.py singbox.py core_runtime.py pool_faults.py connections_view.py connection_history.py subscription_stats.py subscription_stats_view.py platform_ops.py win_proxy.py win_supervisor.py win_updater.py linux_updater.py ferry_win.py qt_theme.py qt_widgets.py qt_views.py qt_app.py; do
     install -m 644 "$src/$module" "$app/$module"
 done
 install -m 644 "$src/theme.css" "$src/使用说明.md" "$app/"
+if [ -f "$src/version.txt" ]; then
+    install -m 644 "$src/version.txt" "$app/version.txt"
+fi
+if [ -f "$src/uninstall.sh" ]; then
+    install -m 755 "$src/uninstall.sh" "$app/uninstall.sh"
+fi
 install -d "$app/rules"
 install -m 644 "$src"/rules/* "$app/rules/"
 install -d "$app/brand"

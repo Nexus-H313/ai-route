@@ -18,6 +18,7 @@ from connections_view import ConnectionsView
 from subscription_stats_view import SubscriptionStatsView
 from home_view import HomeView
 from settings_view import SettingsView
+import linux_updater
 import route_tool
 import subscription
 import tray
@@ -126,10 +127,23 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
             self.nav_labels.append(heading)
             rail.pack_start(heading, False, False, 6)
         self.nav_buttons = {}
+        self.settings_update_dot = None
         def nav_button(key, title, glyph):
             item = styled(Gtk.Button(),"route-nav-row")
             contents = Gtk.Box(spacing=11)
-            contents.pack_start(icon(glyph,Gtk.IconSize.LARGE_TOOLBAR),False,False,0)
+            glyph_widget = icon(glyph,Gtk.IconSize.LARGE_TOOLBAR)
+            if key == "settings":
+                overlay = Gtk.Overlay()
+                overlay.add(glyph_widget)
+                dot = styled(Gtk.Box(), "update-dot")
+                dot.set_halign(Gtk.Align.END)
+                dot.set_valign(Gtk.Align.START)
+                dot.set_no_show_all(True)
+                overlay.add_overlay(dot)
+                self.settings_update_dot = dot
+                contents.pack_start(overlay,False,False,0)
+            else:
+                contents.pack_start(glyph_widget,False,False,0)
             contents.pack_start(styled(label(title),"route-nav-name"),False,False,0)
             item.add(contents)
             item.set_tooltip_text(title)
@@ -306,9 +320,212 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
             action.connect("activate", callback)
             self.add_action(action)
         application.set_accels_for_action("win.back-to-list", ["<Alt>Left","Escape"])
+        self.available_update = None
+        self.update_checking = False
         self.refresh()
         timer = GLib.timeout_add_seconds(2, self.refresh_visible)
-        self.connect("destroy", lambda *_: GLib.source_remove(timer))
+        update_timer = GLib.timeout_add_seconds(6, self._auto_check_update_once)
+        def cleanup_timers(*_):
+            GLib.source_remove(timer)
+            if update_timer:
+                try:
+                    GLib.source_remove(update_timer)
+                except ValueError:
+                    pass
+        self.connect("destroy", cleanup_timers)
+
+    def _auto_check_update_once(self):
+        if linux_updater.should_auto_check():
+            self.check_updates(manual=False)
+        return False
+
+    def _sync_update_badge(self):
+        info = self.available_update
+        if self.settings_update_dot is not None:
+            self.settings_update_dot.set_visible(bool(info))
+        if "settings" in self.nav_buttons:
+            tip = f"设置（发现新版本 v{info['latest']}）" if info else "设置"
+            self.nav_buttons["settings"].set_tooltip_text(tip)
+        self.settings_page.set_update_state(available=info)
+        setter = getattr(self, "tray_set_update", None)
+        if callable(setter):
+            setter(info)
+
+    def open_available_update(self):
+        if self.available_update:
+            self.open_update_dialog(self.available_update, allow_skip=True)
+        else:
+            self.check_updates(manual=True)
+
+    def check_updates(self, manual=False):
+        if self.update_checking:
+            return
+        self.update_checking = True
+        if manual:
+            self.settings_page.set_update_state("正在检查…", busy=True, available=self.available_update)
+
+        def worker():
+            try:
+                info = linux_updater.check_for_update(record=True)
+                GLib.idle_add(finish, True, info)
+            except Exception as err:
+                GLib.idle_add(finish, False, err)
+
+        def finish(ok, payload):
+            self.update_checking = False
+            if not ok:
+                if manual:
+                    msg = str(payload) if isinstance(payload, linux_updater.UpdateError) else "检查更新失败，请稍后重试。"
+                    self.settings_page.set_update_state(msg, busy=False, available=self.available_update)
+                return False
+            info = payload
+            if not info.get("has_update"):
+                self.available_update = None
+                self._sync_update_badge()
+                if manual:
+                    self.settings_page.set_update_state("已是最新", busy=False, available=None)
+                return False
+            if not manual and linux_updater.skipped_version() == info["latest"]:
+                return False
+            self.available_update = info
+            self._sync_update_badge()
+            if manual:
+                self.open_update_dialog(info, allow_skip=False)
+            return False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_update_dialog(self, info, allow_skip=True):
+        if not info:
+            return
+        dialog = Gtk.Dialog(title=f"发现新版本 v{info['latest']}", transient_for=self, modal=True,
+                            destroy_with_parent=True, use_header_bar=True)
+        styled(dialog, "route-shell")
+        dialog.set_default_size(520, 380)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, border_width=18)
+        dialog.get_content_area().pack_start(body, True, True, 0)
+
+        headline = styled(label(f"Ferry v{info['current']}  →  v{info['latest']}"), "route-title")
+        body.pack_start(headline, False, False, 0)
+        sub_txt = ("点击「立即升级」将通过 SHA-256 校验自动升级（无需 sudo，后台代理不中断）。"
+                   if info.get("can_self_update")
+                   else "当前为系统级安装包，请前往 Release 页面下载新版 .deb 手动升级。")
+        body.pack_start(styled(label(sub_txt), "route-kicker"), False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(150)
+        notes_view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        notes_view.get_buffer().set_text(info.get("notes") or "详见 GitHub Release 发布说明。")
+        scroll.add(notes_view)
+        body.pack_start(scroll, True, True, 0)
+
+        status_lbl = styled(label(""), "route-kicker")
+        status_lbl.set_no_show_all(True)
+        bar = styled(Gtk.ProgressBar(show_text=True), "route-progress")
+        bar.set_no_show_all(True)
+        body.pack_start(status_lbl, False, False, 0)
+        body.pack_start(bar, False, False, 0)
+
+        actions = Gtk.Box(spacing=8)
+        body.pack_start(actions, False, False, 0)
+        cancel_event = threading.Event()
+        state = {"busy": False}
+
+        def open_release(*_):
+            Gtk.show_uri_on_window(dialog, info.get("url") or linux_updater.RELEASES_URL, Gdk.CURRENT_TIME)
+
+        release_btn = styled(Gtk.Button(label="查看 Release"), "route-secondary")
+        release_btn.connect("clicked", open_release)
+        actions.pack_start(release_btn, False, False, 0)
+
+        skip_btn = None
+        if allow_skip:
+            skip_btn = styled(Gtk.Button(label="跳过此版本"), "route-secondary")
+            def do_skip(*_):
+                linux_updater.set_skipped_version(info["latest"])
+                self.available_update = None
+                self._sync_update_badge()
+                dialog.destroy()
+            skip_btn.connect("clicked", do_skip)
+            actions.pack_start(skip_btn, False, False, 0)
+
+        close_btn = styled(Gtk.Button(label="稍后再说"), "route-secondary")
+        def on_close(*_):
+            if state["busy"]:
+                cancel_event.set()
+                status_lbl.set_text("正在取消…")
+                return
+            dialog.destroy()
+        close_btn.connect("clicked", on_close)
+        actions.pack_end(close_btn, False, False, 0)
+
+        if info.get("can_self_update"):
+            upgrade_btn = styled(Gtk.Button(label="立即升级"), "route-primary")
+            def start_upgrade(*_):
+                if state["busy"]:
+                    return
+                state["busy"] = True
+                cancel_event.clear()
+                upgrade_btn.set_sensitive(False)
+                if skip_btn is not None:
+                    skip_btn.set_sensitive(False)
+                close_btn.set_label("取消")
+                status_lbl.set_text("正在准备升级…")
+                status_lbl.show()
+                bar.show()
+
+                def on_progress(stage, done, total):
+                    def apply():
+                        status_lbl.set_text(stage)
+                        if total > 0:
+                            frac = min(1.0, done / total)
+                            bar.set_fraction(frac)
+                            bar.set_text(f"{done / 1048576:.1f} / {total / 1048576:.1f} MB")
+                        else:
+                            bar.pulse()
+                            bar.set_text(stage)
+                        return False
+                    GLib.idle_add(apply)
+
+                def run():
+                    try:
+                        archive = linux_updater.download_and_verify(
+                            info, on_progress=on_progress, cancel_event=cancel_event
+                        )
+                        linux_updater.apply_tarball_update(archive, on_progress=on_progress)
+                        GLib.idle_add(done_cb, True, None)
+                    except Exception as err:
+                        GLib.idle_add(done_cb, False, err)
+
+                def done_cb(ok, err):
+                    state["busy"] = False
+                    close_btn.set_label("关闭")
+                    if not ok:
+                        upgrade_btn.set_sensitive(True)
+                        if skip_btn is not None:
+                            skip_btn.set_sensitive(True)
+                        bar.hide()
+                        if isinstance(err, linux_updater.UpdateCancelled):
+                            status_lbl.set_text("已取消下载。")
+                        else:
+                            status_lbl.set_text(str(err) or "升级未完成，请前往 Release 页面手动更新。")
+                        return False
+                    status_lbl.set_text("升级完成，正在重新打开 Ferry…")
+                    dialog.destroy()
+                    try:
+                        linux_updater.relaunch_gui()
+                    except OSError:
+                        pass
+                    self.get_application().quit()
+                    return False
+
+                threading.Thread(target=run, daemon=True).start()
+            upgrade_btn.connect("clicked", start_upgrade)
+            actions.pack_end(upgrade_btn, False, False, 0)
+
+        dialog.connect("delete-event", lambda *_: True if state["busy"] else False)
+        dialog.show_all()
 
     def refresh_visible(self):
         self.refresh_power(poll=True)

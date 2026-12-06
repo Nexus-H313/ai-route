@@ -86,9 +86,16 @@ Generic Clash / sing-box clients pick routes with `generate_204` ping checks. Th
 
 Download the release archive for your platform from [Releases](https://github.com/Nexus-H313/ai-route/releases):
 
-### Linux x86-64 (Ubuntu Desktop)
+### Linux x86-64 (Ubuntu / Debian Desktop)
 
-Install on an Ubuntu desktop with user `systemd`:
+- **`.deb` Package (Recommended for Ubuntu / Debian)**: automatically resolves all GTK3/Python dependencies and registers desktop &amp; user `systemd` integration:
+
+```sh
+sudo apt install ./ferry-linux-x86_64.deb
+ferry gui
+```
+
+- **User-space Archive (No `sudo`, built-in SHA-256 one-click auto-update)**:
 
 ```sh
 tar -xzf ferry-linux-x86_64.tar.gz
@@ -96,6 +103,8 @@ cd ferry
 ./install.sh
 ferry gui
 ```
+
+Both GNOME (`gsettings`) and KDE Plasma (`kioslaverc`) system proxy takeover are supported. To uninstall the user-space edition cleanly (preserving subscriptions unless `--purge` is passed), run `ferry uninstall`.
 
 ### Windows x86-64 (Windows 10 / 11)
 

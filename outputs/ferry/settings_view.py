@@ -2,6 +2,7 @@
 
 from gi.repository import Gtk, Pango
 
+import linux_updater
 from management_view import page, style, text
 from targets import DEFAULT_PRESET, PRESETS
 
@@ -108,6 +109,28 @@ class SettingsView:
         setting_row(runtime, "线路来源", self.source)
         self.target = text("", "route-kicker")
         setting_row(runtime, "当前检测目标", self.target)
+
+        version_box = Gtk.Box(spacing=8)
+        version_box.set_valign(Gtk.Align.CENTER)
+        self.version_label = text(f"v{linux_updater.current_version()}", "route-kicker")
+        self.update_pill = style(Gtk.Button(label="发现新版本"), "update-pill")
+        self.update_pill.set_no_show_all(True)
+        self.update_pill.connect("clicked", lambda *_: owner.open_available_update())
+        self.check_update_btn = style(Gtk.Button(label="检查更新"), "route-secondary")
+        self.check_update_btn.connect("clicked", lambda *_: owner.check_updates(manual=True))
+        version_box.pack_start(self.version_label, False, False, 0)
+        version_box.pack_start(self.update_pill, False, False, 0)
+        version_box.pack_start(self.check_update_btn, False, False, 0)
+        setting_row(runtime, "当前版本", version_box,
+                    "通过 GitHub Releases 检查更新，用户目录安装版支持 SHA-256 校验一键升级。")
+
+        self.auto_update_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.auto_update_switch.set_active(linux_updater.auto_check_enabled())
+        self.auto_update_switch.get_accessible().set_name("启动时自动检查更新")
+        self.auto_update_switch.connect("notify::active", self.auto_update_changed)
+        setting_row(runtime, "启动时自动检查更新", self.auto_update_switch,
+                    "每 12 小时静默检查一次新版本，有更新时仅显示非打扰小红点提示。")
+
         link(runtime, "最近检测与换线", self.show_decision)
         link(runtime, "打开使用说明", owner.open_guide)
         self.notice = text("", "route-warning")
@@ -135,6 +158,24 @@ class SettingsView:
         if w.get_active():
             self.edit("theme", value)
 
+    def auto_update_changed(self, switch, _param):
+        if not self.rendering:
+            try:
+                linux_updater.set_auto_check_enabled(switch.get_active())
+            except OSError:
+                pass
+
+    def set_update_state(self, status_text="", *, busy=False, available=None):
+        self.check_update_btn.set_sensitive(not busy)
+        self.check_update_btn.set_label("检查中…" if busy else "检查更新")
+        ver = f"v{linux_updater.current_version()}"
+        self.version_label.set_text(f"{ver} · {status_text}" if status_text else ver)
+        if available:
+            self.update_pill.set_label(f"● 发现 v{available['latest']}")
+            self.update_pill.show()
+        else:
+            self.update_pill.hide()
+
     def edit(self, key, value):
         if not self.rendering:
             self.owner.apply_setting(key, value)
@@ -159,6 +200,9 @@ class SettingsView:
             # Interval preferences can be set even before an independent subscription is added.
             self.source.set_text(source)
             self.target.set_text(PRESETS[preset].title)
+            want_auto_update = linux_updater.auto_check_enabled()
+            if self.auto_update_switch.get_active() != want_auto_update:
+                self.auto_update_switch.set_active(want_auto_update)
             self.notice.set_text(error)
             self.notice.set_visible(bool(error))
             self.preset = preset

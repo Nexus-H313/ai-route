@@ -27,6 +27,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install runtime verification and test dependencies
         run: |
@@ -74,25 +76,50 @@ jobs:
       - name: Run Linux regression test suite
         run: ./work/run-tests.sh
 
-      - name: Package Linux archive
+      - name: Package Linux archive and .deb installer
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -eu
+          if [ -n "${INPUT_TAG:-}" ]; then
+            raw_tag="$INPUT_TAG"
+          elif [ "${REF_TYPE:-}" = "tag" ]; then
+            raw_tag="$REF_NAME"
+          else
+            latest_tag=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.4.5")
+            raw_tag="${latest_tag}-dev"
+          fi
+          app_version="${raw_tag#v}"
+          printf '%s\n' "$app_version" > outputs/ferry/version.txt
           tar -czf ferry-linux-x86_64.tar.gz \
             --exclude='__pycache__' \
             --exclude='*.pyc' \
             -C outputs ferry
+          ./work/build-deb.sh "$app_version" ferry-linux-x86_64.deb
+          dpkg-deb --info ferry-linux-x86_64.deb
+          dpkg-deb --contents ferry-linux-x86_64.deb | head -n 40
 
-      - name: Upload Linux artifact
+      - name: Upload Linux tar.gz artifact
         uses: actions/upload-artifact@v4
         with:
           name: ferry-linux-x86_64
           path: ferry-linux-x86_64.tar.gz
+
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferry-linux-x86_64-deb
+          path: ferry-linux-x86_64.deb
 
   build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -161,7 +188,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "0.4.2-dev" }
+          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { $t = (git describe --tags --abbrev=0 2>$null); if ($t) { "$t-dev" } else { "0.4.5-dev" } }
           $appVersion = $rawTag.TrimStart("v")
           [System.IO.File]::WriteAllText((Join-Path $PWD "outputs/ferry/version.txt"), "$appVersion`n", [System.Text.UTF8Encoding]::new($false))
           pyinstaller --clean --noconfirm outputs/ferry/ferry_win.spec
@@ -200,7 +227,7 @@ jobs:
           }
           if (-not $iscc) { throw "Inno Setup ISCC.exe not found" }
 
-          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "0.4.2-dev" }
+          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { $t = (git describe --tags --abbrev=0 2>$null); if ($t) { "$t-dev" } else { "0.4.5-dev" } }
           $appVersion = $rawTag.TrimStart("v")
           $srcDir = (Resolve-Path "dist/Ferry").Path
           $outDir = $PWD.Path
@@ -237,10 +264,15 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     runs-on: ubuntu-24.04
     steps:
-      - name: Download Linux artifact
+      - name: Download Linux tar.gz artifact
         uses: actions/download-artifact@v4
         with:
           name: ferry-linux-x86_64
+
+      - name: Download Linux .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ferry-linux-x86_64-deb
 
       - name: Download Windows portable artifact
         uses: actions/download-artifact@v4
@@ -260,17 +292,18 @@ jobs:
         run: |
           set -eu
           tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          sha256sum ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip > SHA256SUMS.txt
+          sha256sum ferry-linux-x86_64.deb ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          notes=$(printf 'Ferry 桌面安装包（Linux x86-64 与 Windows x86-64），内置经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n- **Windows 10/11 安装版（推荐）**：下载 `ferry-windows-x86_64-setup.exe` 双击直接安装（免管理员权限，自动创建桌面与开始菜单快捷方式，可在系统设置中一键卸载）。\n- **Windows 10/11 便携绿色版**：下载 `ferry-windows-x86_64.zip` 解压后直接双击运行 `Ferry\\Ferry.exe`。\n- **Linux (Ubuntu)**：解压 `ferry-linux-x86_64.tar.gz` 后运行 `cd ferry && ./install.sh`，从应用菜单启动 **Ferry** 或执行 `ferry gui`（旧版 `gemini-route` 数据会自动迁移）。')
+          notes=$(printf 'Ferry 桌面安装包（Linux x86-64 与 Windows x86-64），内置经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n- **Windows 10/11 安装版（推荐）**：下载 `ferry-windows-x86_64-setup.exe` 双击直接安装（免管理员权限，支持内置 SHA-256 自动静默升级与一键卸载）。\n- **Windows 10/11 便携绿色版**：下载 `ferry-windows-x86_64.zip` 解压后直接双击运行 `Ferry\\Ferry.exe`。\n- **Linux (Ubuntu / Debian) `.deb` 安装包（推荐）**：下载 `ferry-linux-x86_64.deb`，双击或执行 `sudo apt install ./ferry-linux-x86_64.deb` 自动拉齐全部依赖安装。\n- **Linux 免 sudo 用户目录版**：解压 `ferry-linux-x86_64.tar.gz` 后运行 `cd ferry && ./install.sh`，支持界面内非打扰小红点检测更新与免 sudo 一键原地升级（卸载可执行 `ferry uninstall`）。')
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$tag" ferry-linux-x86_64.deb ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
           else
             extra=""
             case "$tag" in
               *-*) extra="--prerelease" ;;
             esac
             gh release create "$tag" \
+              ferry-linux-x86_64.deb \
               ferry-linux-x86_64.tar.gz \
               ferry-windows-x86_64-setup.exe \
               ferry-windows-x86_64.zip \

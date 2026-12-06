@@ -83,9 +83,16 @@
 
 从 [Releases](https://github.com/Nexus-H313/ai-route/releases) 下载对应平台安装包：
 
-### Linux x86-64（Ubuntu 桌面）
+### Linux x86-64（Ubuntu / Debian 桌面）
 
-在带用户级 systemd 的 Ubuntu 桌面上解压安装：
+- **`.deb` 安装包（Ubuntu / Debian 推荐）**：自动拉齐 GTK3 / Python 全部系统依赖，开箱即用：
+
+```sh
+sudo apt install ./ferry-linux-x86_64.deb
+ferry gui
+```
+
+- **用户目录压缩包（免 `sudo`，支持界面内非打扰小红点更新与 SHA-256 一键原地升级）**：
 
 ```sh
 tar -xzf ferry-linux-x86_64.tar.gz
@@ -93,6 +100,8 @@ cd ferry
 ./install.sh
 ferry gui
 ```
+
+同时支持 GNOME（`gsettings`）与 KDE Plasma（`kioslaverc`）系统代理自动接管。卸载用户目录版可直接运行 `ferry uninstall`（默认保留订阅与统计，加 `--purge` 一并清空）。
 
 ### Windows x86-64（Windows 10 / 11）
 

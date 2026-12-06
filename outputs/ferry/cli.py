@@ -64,7 +64,7 @@ def main(routes):
     p.add_argument("--file", help="本地 YAML 文件或二维码图片")
     p.add_argument("--name", help="添加时填写备注，更新或移除时指定订阅名称")
     p.add_argument("--all", action="store_true", help="import-clash 时导入本机所有远程订阅")
-    p = sub.add_parser("desktop", help="GNOME 系统代理与非大陆流量分流")
+    p = sub.add_parser("desktop", help="Linux / Windows 系统代理与非大陆流量分流")
     p.add_argument("action", choices=("status", "on", "off", "follow", "guard"))
     p.add_argument("--preset", **preset_arg)
     p = sub.add_parser("core", help="独立代理双内核复测与切换")
@@ -73,6 +73,10 @@ def main(routes):
     p.add_argument("--node", help="指定订阅内的节点")
     p = sub.add_parser("gui", help="打开桌面窗口")
     p.add_argument("--qt", action="store_true", help="使用 PySide6 (Qt6) 桌面界面")
+    p = sub.add_parser("update", help="检查或升级 Linux 用户安装版 Ferry")
+    p.add_argument("--apply", action="store_true", help="下载并通过 SHA-256 校验后原地升级")
+    p = sub.add_parser("uninstall", help="卸载 Linux 用户目录安装版 Ferry")
+    p.add_argument("--purge", action="store_true", help="同时删除订阅与统计状态目录")
     sub.add_parser("watch-faults", help="在启用定时检测时监听 Antigravity 连接故障")
     p = sub.add_parser("status", help="查看实测排名")
     p.add_argument("--all", action="store_true")
@@ -148,6 +152,40 @@ def main(routes):
             return qt_app.show()
         import window
         return window.show()
+    if args.command == "update":
+        if platform_ops.IS_WINDOWS:
+            print("Windows 版本请在桌面端「设置 → 检查更新」中升级。", file=sys.stderr)
+            return 1
+        import linux_updater
+        try:
+            info = linux_updater.check_for_update(record=True)
+            if not info.get("has_update"):
+                print(f"当前已是最新版本 v{info['current']}。")
+                return 0
+            print(f"发现新版本：v{info['current']} -> v{info['latest']}  ({info['url']})")
+            if not args.apply:
+                if info.get("can_self_update"):
+                    print("运行 `ferry update --apply` 可自动校验并升级。")
+                else:
+                    print("当前为系统安装版，请前往 Release 页面下载新版 .deb 升级。")
+                return 0
+            archive = linux_updater.download_and_verify(info)
+            linux_updater.apply_tarball_update(archive)
+            print(f"已升级到 v{info['latest']}。")
+            return 0
+        except linux_updater.UpdateError as err:
+            print(str(err), file=sys.stderr)
+            return 1
+    if args.command == "uninstall":
+        if platform_ops.IS_WINDOWS:
+            print("Windows 版本请在系统「设置 → 应用」中卸载 Ferry。", file=sys.stderr)
+            return 1
+        script = platform_ops.resource_dir() / "uninstall.sh"
+        if not script.is_file():
+            print("未找到用户目录卸载脚本（如通过 .deb 安装请使用 `sudo apt remove ferry`）。", file=sys.stderr)
+            return 1
+        cmd = ["/bin/sh", str(script)] + (["--purge"] if args.purge else [])
+        return subprocess.run(cmd).returncode
     if args.command == "target":
         if args.preset:
             routes.select_preset(args.preset)

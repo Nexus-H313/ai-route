@@ -197,3 +197,24 @@ button.settings-link:hover:not(:disabled) { color: @route_blue; background-color
 .trend-reading.trend-missing { color: @route_muted; font-size: 16px; }
 .trend-reading.trend-failed { color: @route_warning; }
 .trend-unit { color: @route_muted; font-size: 12px; }
+
+.update-dot {
+  background-color: #e53935;
+  border-radius: 99px;
+  min-width: 8px;
+  min-height: 8px;
+  border: 1px solid @route_surface;
+}
+button.update-pill {
+  background-color: alpha(#e53935, .14);
+  color: #e53935;
+  border: 1px solid alpha(#e53935, .35);
+  border-radius: 99px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: none;
+}
+button.update-pill:hover {
+  background-color: alpha(#e53935, .24);
+}

@@ -66,6 +66,17 @@ def _smoke_test(report_path=None):
         return 1
 
 
+def _release_proxy():
+    """Release Ferry-owned Windows system proxy & env vars without removing autostart."""
+    import win_proxy
+
+    try:
+        win_proxy.direct()
+    except Exception:
+        pass
+    return 0
+
+
 def _uninstall_cleanup():
     """Release Ferry-owned Windows proxy settings and autostart entry before uninstall."""
     import platform_ops
@@ -87,6 +98,8 @@ def main():
     if args:
         if args[0] == "--smoke-test":
             return _smoke_test(args[1] if len(args) > 1 else None)
+        if args[0] == "--release-proxy":
+            return _release_proxy()
         if args[0] == "--uninstall-cleanup":
             return _uninstall_cleanup()
         if args == ["--minimized"]:

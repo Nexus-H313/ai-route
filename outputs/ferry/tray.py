@@ -48,6 +48,29 @@ def attach(window):
     indicator.set_secondary_activate_target(show)
     indicator.set_status(backend.IndicatorStatus.ACTIVE)
 
+    update_state = {"item": None, "info": None}
+
+    def set_update(info):
+        existing = update_state["item"]
+        if not info:
+            if existing is not None:
+                menu.remove(existing)
+                update_state["item"] = None
+            update_state["info"] = None
+            return
+        update_state["info"] = info
+        title = f"● 发现新版本 v{info['latest']}"
+        if existing is None:
+            item = Gtk.MenuItem(label=title)
+            item.connect("activate", lambda *_: window.open_update_dialog(update_state["info"], allow_skip=True))
+            item.show()
+            menu.insert(item, 2)
+            update_state["item"] = item
+        else:
+            existing.set_label(title)
+
+    window.tray_set_update = set_update
+
     def close_to_tray(win, _event):
         # A desktop without a connected tray must still be able to close the app.
         return win.hide_on_delete() if indicator.props.connected else win.quit_ferry()
