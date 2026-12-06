@@ -412,11 +412,41 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
                    else "当前为系统级安装包，请前往 Release 页面下载新版 .deb 手动升级。")
         body.pack_start(styled(label(sub_txt), "route-kicker"), False, False, 0)
 
-        scroll = Gtk.ScrolledWindow()
+        scroll = styled(Gtk.ScrolledWindow(), "update-notes-box")
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_min_content_height(150)
+        scroll.set_min_content_height(160)
         notes_view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        notes_view.get_buffer().set_text(info.get("notes") or "详见 GitHub Release 发布说明。")
+        notes_view.set_left_margin(12)
+        notes_view.set_right_margin(12)
+        notes_view.set_top_margin(10)
+        notes_view.set_bottom_margin(10)
+        buf = notes_view.get_buffer()
+        h_tag = buf.create_tag("heading", weight=Pango.Weight.BOLD, scale=1.08, pixels_above_lines=4, pixels_below_lines=3)
+        b_tag = buf.create_tag("bold", weight=Pango.Weight.BOLD)
+        c_tag = buf.create_tag("code", family="monospace")
+        raw_notes = (info.get("notes") or "详见 GitHub Release 发布说明。").strip()
+        for idx, line in enumerate(raw_notes.splitlines()):
+            if idx:
+                buf.insert(buf.get_end_iter(), "\n")
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                text_line = stripped.lstrip("#").strip()
+                buf.insert_with_tags(buf.get_end_iter(), text_line, h_tag)
+                continue
+            if stripped.startswith(("- ", "* ")):
+                line = "  • " + stripped[2:]
+            pos = 0
+            for m in __import__("re").finditer(r"(\*\*[^*]+\*\*|`[^`]+`)", line):
+                if m.start() > pos:
+                    buf.insert(buf.get_end_iter(), line[pos:m.start()])
+                token = m.group(0)
+                if token.startswith("**"):
+                    buf.insert_with_tags(buf.get_end_iter(), token[2:-2], b_tag)
+                else:
+                    buf.insert_with_tags(buf.get_end_iter(), token[1:-1], c_tag)
+                pos = m.end()
+            if pos < len(line):
+                buf.insert(buf.get_end_iter(), line[pos:])
         scroll.add(notes_view)
         body.pack_start(scroll, True, True, 0)
 
@@ -458,7 +488,6 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
                 return
             dialog.destroy()
         close_btn.connect("clicked", on_close)
-        actions.pack_end(close_btn, False, False, 0)
 
         if info.get("can_self_update"):
             upgrade_btn = styled(Gtk.Button(label="立即升级"), "route-primary")
@@ -523,6 +552,7 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
                 threading.Thread(target=run, daemon=True).start()
             upgrade_btn.connect("clicked", start_upgrade)
             actions.pack_end(upgrade_btn, False, False, 0)
+        actions.pack_end(close_btn, False, False, 0)
 
         dialog.connect("delete-event", lambda *_: True if state["busy"] else False)
         dialog.show_all()

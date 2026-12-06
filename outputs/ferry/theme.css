@@ -218,3 +218,13 @@ button.update-pill {
 button.update-pill:hover {
   background-color: alpha(#e53935, .24);
 }
+.update-notes-box {
+  background-color: @route_surface;
+  border: 1px solid @route_line;
+  border-radius: 9px;
+}
+.update-notes-box textview,
+.update-notes-box textview text {
+  background-color: @route_surface;
+  color: @route_ink;
+}
