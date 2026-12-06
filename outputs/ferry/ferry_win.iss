@@ -72,7 +72,7 @@ begin
     '$dir = ''' + EscDir + '''; ' +
     'Get-Process Ferry -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; ' +
     'Get-Process mihomo, sing-box -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'Where-Object { $_.Path -and ($_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) -or $_.Path -like ''*\_internal\runtime\mihomo.exe'' -or $_.Path -like ''*\_internal\runtime\sing-box.exe'') } | ' +
     'Stop-Process -Force -ErrorAction SilentlyContinue; ' +
     'Start-Sleep -Milliseconds 500"';
   Exec('powershell.exe', Cmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

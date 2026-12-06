@@ -90,7 +90,9 @@ def main():
             return _uninstall_cleanup()
         import route_tool
         return route_tool.main()
+    import platform_ops
     import qt_app
+    platform_ops.enable_win_kill_on_close()
     return qt_app.show()
 
 

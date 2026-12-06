@@ -240,6 +240,7 @@ class WindowsPlatformTest(unittest.TestCase):
         self.assertIn("PrivilegesRequired=lowest", text)
         self.assertIn("--uninstall-cleanup", text)
         self.assertIn("CurUninstallStepChanged", text)
+        self.assertIn(r"_internal\runtime\mihomo.exe", text)
 
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is not installed in this Python environment")
@@ -354,6 +355,31 @@ class WindowsRealIntegrationTest(unittest.TestCase):
         # 32x32 blank white RGBA buffer should cleanly return None (not crash or miss DLLs).
         result = qr_import.decode_pixels(32, 32, 4, 32 * 4, b"\xff" * (32 * 32 * 4))
         self.assertIsNone(result)
+
+    def test_real_win_job_object_kills_child_on_close(self):
+        import subprocess
+        job = platform_ops.create_win_kill_job()
+        self.assertIsNotNone(job)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **platform_ops.popen_kwargs(),
+        )
+        try:
+            self.assertTrue(platform_ops.assign_win_job(job, int(proc._handle)))
+            self.assertIsNone(proc.poll())
+            self.assertTrue(platform_ops.close_win_handle(job))
+            job = None
+            proc.wait(timeout=3)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if job:
+                platform_ops.close_win_handle(job)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
 
     def _sample_doc(self):
         return sub.pool("win-real", [{
