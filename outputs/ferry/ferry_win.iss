@@ -55,6 +55,7 @@ Name: "{autodesktop}\Ferry"; Filename: "{app}\Ferry.exe"; IconFilename: "{app}\F
 
 [Run]
 Filename: "{app}\Ferry.exe"; Description: "立即启动 Ferry (Launch Ferry)"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Ferry.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilent
 
 [UninstallRun]
 Filename: "{app}\Ferry.exe"; Parameters: "--uninstall-cleanup"; RunOnceId: "FerryUninstallCleanup"; Flags: runhidden waituntilterminated skipifdoesntexist
@@ -76,6 +77,11 @@ begin
     'Stop-Process -Force -ErrorAction SilentlyContinue; ' +
     'Start-Sleep -Milliseconds 500"';
   Exec('powershell.exe', Cmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function ShouldRelaunchAfterSilent(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

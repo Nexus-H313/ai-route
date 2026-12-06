@@ -240,7 +240,99 @@ class WindowsPlatformTest(unittest.TestCase):
         self.assertIn("PrivilegesRequired=lowest", text)
         self.assertIn("--uninstall-cleanup", text)
         self.assertIn("CurUninstallStepChanged", text)
+        self.assertIn("ShouldRelaunchAfterSilent", text)
         self.assertIn(r"_internal\runtime\mihomo.exe", text)
+
+    def test_win_updater_version_comparison_and_checksums(self):
+        import win_updater
+        self.assertTrue(win_updater.is_newer("0.4.2", "0.4.1"))
+        self.assertTrue(win_updater.is_newer("v0.4.2", "0.4.2-dev"))
+        self.assertTrue(win_updater.is_newer("1.0.0", "0.9.9"))
+        self.assertFalse(win_updater.is_newer("0.4.1", "0.4.1"))
+        self.assertFalse(win_updater.is_newer("0.4.1", "0.4.2"))
+        digest = "a" * 64
+        sums = win_updater.parse_checksums(
+            f"{digest}  ferry-windows-x86_64-setup.exe\n"
+            f"{'b' * 64} *ferry-windows-x86_64.zip\n"
+        )
+        self.assertEqual(sums["ferry-windows-x86_64-setup.exe"], digest)
+        self.assertEqual(sums["ferry-windows-x86_64.zip"], "b" * 64)
+
+    def test_win_updater_state_preferences_and_download_verification(self):
+        import hashlib
+        import http.server
+        import threading
+        import win_updater
+
+        with patch.object(platform_ops, "IS_WINDOWS", True):
+            self.assertTrue(win_updater.auto_check_enabled())
+            self.assertTrue(win_updater.should_auto_check(now=1_700_000_000))
+            win_updater._record_check(now=1_700_000_000)
+            self.assertFalse(win_updater.should_auto_check(now=1_700_000_100))
+            self.assertTrue(win_updater.should_auto_check(now=1_700_000_000 + win_updater.AUTO_INTERVAL_SECONDS))
+            win_updater.set_auto_check_enabled(False)
+            self.assertFalse(win_updater.should_auto_check(now=1_800_000_000))
+            win_updater.set_skipped_version("v0.4.2")
+            self.assertEqual(win_updater.skipped_version(), "0.4.2")
+
+        payload = b"MZ-fake-ferry-installer-payload" * 1024
+        good_sha = hashlib.sha256(payload).hexdigest()
+        bad_sha = "0" * 64
+        files = {
+            "/setup.exe": payload,
+            "/SHA256SUMS.txt": f"{good_sha}  {win_updater.SETUP_ASSET}\n".encode("utf-8"),
+            "/BADSUMS.txt": f"{bad_sha}  {win_updater.SETUP_ASSET}\n".encode("utf-8"),
+        }
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = files.get(self.path)
+                if body is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.stack.callback(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.stack.callback(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        progress_calls = []
+        dest = Path(self.temp) / "upd"
+        with patch.object(win_updater, "_proxy_candidates", return_value=[{}]):
+            out = win_updater.download_and_verify(
+                {
+                    "tag": "v0.4.2",
+                    "setup_url": f"{base}/setup.exe",
+                    "checksum_url": f"{base}/SHA256SUMS.txt",
+                    "setup_size": len(payload),
+                },
+                on_progress=lambda stage, done, total: progress_calls.append((stage, done, total)),
+                dest_dir=dest,
+            )
+            self.assertTrue(out.is_file())
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertTrue(progress_calls)
+
+            with self.assertRaises(win_updater.UpdateError):
+                win_updater.download_and_verify(
+                    {
+                        "tag": "v0.4.3",
+                        "setup_url": f"{base}/setup.exe",
+                        "checksum_url": f"{base}/BADSUMS.txt",
+                    },
+                    dest_dir=dest / "bad",
+                )
+            self.assertFalse((dest / "bad" / f"{win_updater.SETUP_ASSET}.part").exists())
 
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is not installed in this Python environment")

@@ -14,6 +14,8 @@ datas = [
 ]
 if (ROOT / "ferry.ico").is_file():
     datas.append((str(ROOT / "ferry.ico"), "."))
+if (ROOT / "version.txt").is_file():
+    datas.append((str(ROOT / "version.txt"), "."))
 
 hiddenimports = [
     "cli",
@@ -43,6 +45,7 @@ hiddenimports = [
     "targets",
     "win_proxy",
     "win_supervisor",
+    "win_updater",
     "yaml",
 ]
 

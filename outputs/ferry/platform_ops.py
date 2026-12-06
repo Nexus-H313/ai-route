@@ -485,7 +485,8 @@ def create_win_kill_job():
         if not job:
             return None
         info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # KILL_ON_JOB_CLOSE (0x2000) | BREAKAWAY_OK (0x0800) so the updater installer can detach cleanly.
+        info.BasicLimitInformation.LimitFlags = 0x00002000 | 0x00000800
         if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
             k32.CloseHandle(job)
             return None

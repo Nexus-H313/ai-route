@@ -1,9 +1,10 @@
 """Workspace pages for the PySide6 Ferry desktop application, faithful to Linux GTK design."""
 from datetime import date, datetime
 import math
+import threading
 import time
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -56,6 +58,7 @@ import storage
 import subscription
 import subscription_stats
 from targets import PRESETS, slot_values
+import win_updater
 
 
 class _NumericItem(QTableWidgetItem):
@@ -1723,12 +1726,42 @@ class SettingsPage(QWidget):
         self.target_val = make_label("gemini", "kicker", wrap=False)
         self._row(run_lay, "当前检测目标", self.target_val)
         self.autostart_sw = None
+        self.auto_update_sw = None
+        self.version_val = None
+        self.update_btn = None
+        self.update_status_lbl = None
         if platform_ops.IS_WINDOWS:
             sw = ToggleSwitch()
             sw.toggled.connect(self._toggle_autostart)
             self._switches.append(sw)
             self.autostart_sw = sw
             self._row(run_lay, "登录 Windows 时自动启动", sw)
+
+            u_sw = ToggleSwitch()
+            u_sw.toggled.connect(self._toggle_auto_update)
+            self._switches.append(u_sw)
+            self.auto_update_sw = u_sw
+            self._row(
+                run_lay,
+                "启动时自动检查更新",
+                u_sw,
+                "每 12 小时在后台检查一次 GitHub 新版本（优先走本地代理）。",
+            )
+
+            self.version_val = make_label(f"v{win_updater.current_version()}", "kicker", wrap=False)
+            self._row(run_lay, "当前版本", self.version_val)
+
+            upd_box = QWidget()
+            upd_lay = QHBoxLayout(upd_box)
+            upd_lay.setContentsMargins(0, 0, 0, 0)
+            upd_lay.setSpacing(8)
+            self.update_status_lbl = make_label("", "kicker", wrap=False)
+            self.update_btn = QPushButton("检查更新")
+            self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.update_btn.clicked.connect(self._check_updates)
+            upd_lay.addWidget(self.update_status_lbl)
+            upd_lay.addWidget(self.update_btn)
+            self._row(run_lay, "软件更新", upd_box)
         self._link_row(run_lay, "最近检测与换线", self._show_decision)
         self._link_row(run_lay, "打开使用说明", self._open_guide)
         right_col.addWidget(run_card)
@@ -1814,6 +1847,24 @@ class SettingsPage(QWidget):
                 platform_ops.set_autostart(enabled)
             except OSError:
                 pass
+
+    def _toggle_auto_update(self, enabled):
+        if not self.syncing:
+            try:
+                win_updater.set_auto_check_enabled(enabled)
+            except OSError:
+                pass
+
+    def _check_updates(self):
+        if hasattr(self.owner, "check_updates"):
+            self.owner.check_updates(manual=True)
+
+    def set_update_state(self, text="", busy=False):
+        if self.update_status_lbl is not None:
+            self.update_status_lbl.setText(text)
+        if self.update_btn is not None:
+            self.update_btn.setEnabled(not busy)
+            self.update_btn.setText("正在检查…" if busy else "检查更新")
 
     def _show_rules(self):
         dlg = QDialog(self)
@@ -1928,5 +1979,162 @@ class SettingsPage(QWidget):
             self.target_val.setText(PRESETS[preset].title if preset in PRESETS else preset)
             if self.autostart_sw is not None:
                 self.autostart_sw.setChecked(platform_ops.autostart_enabled())
+            if self.auto_update_sw is not None:
+                self.auto_update_sw.setChecked(win_updater.auto_check_enabled())
+            if self.version_val is not None:
+                self.version_val.setText(f"v{win_updater.current_version()}")
         finally:
             self.syncing = False
+
+
+class UpdateDialog(QDialog):
+    """Modal dialog for reviewing release notes and running SHA-256 verified Windows updates."""
+
+    _progress = Signal(str, int, int)
+    _finished = Signal(bool, object)
+
+    def __init__(self, owner, info, allow_skip=False):
+        super().__init__(owner)
+        self.owner = owner
+        self.info = info
+        self._downloading = False
+        self._cancel = threading.Event()
+
+        self.setWindowTitle(f"发现新版本 v{info['latest']}")
+        self.resize(520, 380)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        lay.addWidget(make_label(f"Ferry v{info['latest']} 已发布", "sectionTitle"))
+        size_mb = f" · 约 {info['setup_size'] / (1024 * 1024):.1f} MB" if info.get("setup_size") else ""
+        lay.addWidget(make_label(f"当前版本：v{info['current']}  →  最新版本：v{info['latest']}{size_mb}", "muted"))
+
+        notes = QPlainTextEdit()
+        notes.setReadOnly(True)
+        notes.setPlainText(info.get("notes") or "该版本未附带更新说明，可前往 GitHub Release 页面查看详情。")
+        lay.addWidget(notes, 1)
+
+        self.status_lbl = make_label("", "kicker")
+        self.status_lbl.setVisible(False)
+        lay.addWidget(self.status_lbl)
+
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setVisible(False)
+        lay.addWidget(self.bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.skip_btn = QPushButton("跳过此版本")
+        self.skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.skip_btn.clicked.connect(self._skip_version)
+        self.skip_btn.setVisible(bool(allow_skip))
+        btn_row.addWidget(self.skip_btn)
+
+        self.web_btn = QPushButton("前往 Release 页面")
+        self.web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.web_btn.clicked.connect(self._open_release)
+        btn_row.addWidget(self.web_btn)
+        btn_row.addStretch()
+
+        self.close_btn = QPushButton("稍后")
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.clicked.connect(self._cancel_or_close)
+        btn_row.addWidget(self.close_btn)
+
+        can_auto = bool(info.get("setup_url") and info.get("checksum_url"))
+        label = "下载并安装" if info.get("installed") else "下载新版安装程序"
+        self.install_btn = QPushButton(label)
+        self.install_btn.setProperty("role", "primary")
+        self.install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_btn.setVisible(can_auto)
+        self.install_btn.clicked.connect(self._start_download)
+        btn_row.addWidget(self.install_btn)
+        lay.addLayout(btn_row)
+
+        self._progress.connect(self._on_progress)
+        self._finished.connect(self._on_finished)
+
+    def _open_release(self):
+        QDesktopServices.openUrl(QUrl(self.info.get("url") or win_updater.RELEASES_URL))
+
+    def _skip_version(self):
+        try:
+            win_updater.set_skipped_version(self.info["latest"])
+        except OSError:
+            pass
+        self.reject()
+
+    def _cancel_or_close(self):
+        if self._downloading:
+            self._cancel.set()
+            self.status_lbl.setText("正在取消下载…")
+            self.close_btn.setEnabled(False)
+            return
+        self.reject()
+
+    def closeEvent(self, event):
+        if self._downloading:
+            self._cancel.set()
+        super().closeEvent(event)
+
+    def _start_download(self):
+        if self._downloading:
+            return
+        self._downloading = True
+        self._cancel.clear()
+        self.install_btn.setEnabled(False)
+        self.skip_btn.setEnabled(False)
+        self.close_btn.setText("取消下载")
+        self.status_lbl.setText("正在准备下载更新…")
+        self.status_lbl.setVisible(True)
+        self.bar.setRange(0, 0)
+        self.bar.setVisible(True)
+
+        def worker():
+            try:
+                path = win_updater.download_and_verify(
+                    self.info,
+                    on_progress=lambda stage, done, total: self._progress.emit(stage, done, total),
+                    cancel_event=self._cancel,
+                )
+            except Exception as err:
+                self._finished.emit(False, err)
+            else:
+                self._finished.emit(True, path)
+
+        threading.Thread(target=worker, name="ferry-updater-download", daemon=True).start()
+
+    def _on_progress(self, stage, done, total):
+        if total > 0:
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(min(1000, int(done * 1000 / total)))
+            self.status_lbl.setText(f"{stage} {done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB")
+        else:
+            self.bar.setRange(0, 0)
+            self.status_lbl.setText(stage)
+
+    def _on_finished(self, ok, value):
+        self._downloading = False
+        self.close_btn.setEnabled(True)
+        self.close_btn.setText("关闭")
+        if not ok:
+            self.install_btn.setEnabled(True)
+            self.skip_btn.setEnabled(True)
+            self.bar.setVisible(False)
+            if isinstance(value, win_updater.UpdateCancelled):
+                self.status_lbl.setText("已取消下载。")
+            else:
+                self.status_lbl.setText(str(value) or "更新下载失败，可前往 Release 页面手动下载。")
+            return
+        self.status_lbl.setText("SHA-256 校验通过，正在启动安装程序…")
+        try:
+            win_updater.launch_installer(value, silent=bool(self.info.get("installed")))
+        except Exception as err:
+            self.install_btn.setEnabled(True)
+            self.status_lbl.setText(f"启动安装程序失败：{err}")
+            return
+        self.accept()
+        if hasattr(self.owner, "exit_for_update"):
+            self.owner.exit_for_update()

@@ -31,6 +31,7 @@ from qt_views import (
     SettingsPage,
     SourcesPage,
     StatsPage,
+    UpdateDialog,
 )
 from qt_widgets import (
     APP_NAME,
@@ -46,6 +47,7 @@ import route_tool
 import storage
 import subscription
 from targets import PRESETS
+import win_updater
 
 
 class FerryMainWindow(QMainWindow):
@@ -63,6 +65,7 @@ class FerryMainWindow(QMainWindow):
         self.quit_requested = False
         self.active_nav = "home"
         self.retest_busy = False
+        self.update_busy = False
         self.pending_target = None
         self.submitting_scans = set()
 
@@ -217,6 +220,13 @@ class FerryMainWindow(QMainWindow):
             self.change_power(True)
         else:
             self.refresh_all()
+
+        self.update_timer = QTimer(self)
+        self.update_timer.setSingleShot(True)
+        self.update_timer.setInterval(8000)
+        self.update_timer.timeout.connect(self._auto_check_updates)
+        if platform_ops.IS_WINDOWS and win_updater.should_auto_check():
+            self.update_timer.start()
 
     def _setup_tray(self):
         self.tray = None
@@ -487,6 +497,52 @@ class FerryMainWindow(QMainWindow):
                     QApplication.quit()
 
         self.bridge.run(run, done)
+
+    def _auto_check_updates(self):
+        if platform_ops.IS_WINDOWS and win_updater.should_auto_check():
+            self.check_updates(manual=False)
+
+    def check_updates(self, manual=True):
+        if not platform_ops.IS_WINDOWS or self.update_busy:
+            return
+        self.update_busy = True
+        if manual:
+            self.settings_page.set_update_state("正在检查更新…", busy=True)
+
+        def run():
+            return win_updater.check_for_update(record=True)
+
+        def done(ok, value):
+            self.update_busy = False
+            if not ok:
+                if manual:
+                    self.settings_page.set_update_state("检查失败", busy=False)
+                    QMessageBox.warning(self, "检查更新失败", str(value) or "暂时无法连接 GitHub，请稍后重试。")
+                return
+            info = value
+            if not info.get("has_update"):
+                if manual:
+                    self.settings_page.set_update_state(f"已是最新（v{info['current']}）", busy=False)
+                return
+            if not manual and win_updater.skipped_version() == info["latest"]:
+                return
+            self.settings_page.set_update_state(f"发现新版本 v{info['latest']}", busy=False)
+            dlg = UpdateDialog(self, info, allow_skip=not manual)
+            dlg.exec()
+
+        self.bridge.run(run, done)
+
+    def exit_for_update(self):
+        """Shut down local core and exit while preserving power state so the new build resumes proxy."""
+        self.quit_requested = True
+        self.timer.stop()
+        self.update_timer.stop()
+        if self.tray is not None:
+            self.tray.hide()
+        if platform_ops.IS_WINDOWS:
+            import win_supervisor
+            win_supervisor.get_supervisor().shutdown()
+        QApplication.quit()
 
     def quit_ferry(self):
         self.quit_requested = True

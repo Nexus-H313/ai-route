@@ -161,6 +161,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "0.4.2-dev" }
+          $appVersion = $rawTag.TrimStart("v")
+          [System.IO.File]::WriteAllText((Join-Path $PWD "outputs/ferry/version.txt"), "$appVersion`n", [System.Text.UTF8Encoding]::new($false))
           pyinstaller --clean --noconfirm outputs/ferry/ferry_win.spec
           if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
@@ -197,7 +200,7 @@ jobs:
           }
           if (-not $iscc) { throw "Inno Setup ISCC.exe not found" }
 
-          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "0.4.0-dev" }
+          $rawTag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "0.4.2-dev" }
           $appVersion = $rawTag.TrimStart("v")
           $srcDir = (Resolve-Path "dist/Ferry").Path
           $outDir = $PWD.Path
