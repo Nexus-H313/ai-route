@@ -204,6 +204,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -eu
@@ -211,8 +212,8 @@ jobs:
           sha256sum ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           notes=$(printf 'Ferry 桌面安装包（Linux x86-64 与 Windows x86-64），内置经校验的 Mihomo v1.19.33、sing-box v1.14.7 与本地二维码识别组件。\n\n- **Linux (Ubuntu)**：解压 `ferry-linux-x86_64.tar.gz` 后运行 `cd ferry && ./install.sh`，从应用菜单启动 **Ferry** 或执行 `ferry gui`（旧版 `gemini-route` 数据会自动迁移）。\n- **Windows 10/11**：解压 `ferry-windows-x86_64.zip`，直接双击运行 `Ferry\\Ferry.exe`（内置 PySide6 桌面界面、系统托盘与 Windows 系统代理接管）。')
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip SHA256SUMS.txt --clobber
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" ferry-linux-x86_64.tar.gz ferry-windows-x86_64.zip SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
           else
             extra=""
             case "$tag" in
@@ -222,6 +223,7 @@ jobs:
               ferry-linux-x86_64.tar.gz \
               ferry-windows-x86_64.zip \
               SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
               --title "Ferry ${tag} — Linux & Windows x86-64" \
               --notes "$notes" \
               --generate-notes \
