@@ -35,6 +35,7 @@ HAS_PYSIDE6 = importlib.util.find_spec("PySide6") is not None
 class MemoryRegistry:
     def __init__(self):
         self.data = {"ProxyEnable": 0, "ProxyServer": "", "ProxyOverride": ""}
+        self.env = {}
         self.notified = 0
 
     def read(self):
@@ -43,6 +44,16 @@ class MemoryRegistry:
     def write(self, updates):
         self.data.update(updates)
         self.notified += 1
+
+    def read_env(self):
+        return dict(self.env)
+
+    def write_env(self, updates):
+        for k, v in updates.items():
+            if v is None:
+                self.env.pop(k, None)
+            else:
+                self.env[k] = v
 
 
 class WindowsPlatformTest(unittest.TestCase):
@@ -105,6 +116,8 @@ class WindowsPlatformTest(unittest.TestCase):
             self.assertIn("接管", msg)
             self.assertEqual(reg.data["ProxyEnable"], 1)
             self.assertEqual(reg.data["ProxyServer"], "127.0.0.1:8899")
+            self.assertEqual(reg.env.get("HTTPS_PROXY"), "http://127.0.0.1:8899")
+            self.assertEqual(reg.env.get("HTTP_PROXY"), "http://127.0.0.1:8899")
             self.assertEqual(reg.notified, 1)
             self.assertEqual(win_proxy.status(), "on")
 
@@ -117,6 +130,7 @@ class WindowsPlatformTest(unittest.TestCase):
 
             win_proxy.direct()
             self.assertEqual(reg.data["ProxyEnable"], 0)
+            self.assertNotIn("HTTPS_PROXY", reg.env)
             self.assertEqual(win_proxy.status(), "off")
             self.assertIsNone(win_proxy.backup())
 
