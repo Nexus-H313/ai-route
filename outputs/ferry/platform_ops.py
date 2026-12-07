@@ -140,14 +140,17 @@ def _is_virtual_ip(raw_ip):
     return any(addr in net for net in _FAKE_IP_V6)
 
 
-def parse_win_uplink_json(raw):
-    """Pick the best physical default route adapter and DNS list from CIM JSON output."""
+_WIN_UPLINK_CACHE = {"alias": None, "ifindex": None, "dns": [], "ts": 0.0}
+
+
+def _parse_win_uplink_details(raw):
+    """Pick the best physical default route adapter, DNS list, and InterfaceIndex from CIM JSON."""
     if not raw or not raw.strip():
-        return None, []
+        return None, [], None
     try:
         data = json.loads(raw)
     except ValueError:
-        return None, []
+        return None, [], None
     entries = data if isinstance(data, list) else [data]
     candidates = []
     for item in entries:
@@ -164,6 +167,10 @@ def parse_win_uplink_json(raw):
             metric = int(item.get("Metric", 9999))
         except (TypeError, ValueError):
             metric = 9999
+        try:
+            ifindex = int(item.get("IfIndex")) if item.get("IfIndex") is not None else None
+        except (TypeError, ValueError):
+            ifindex = None
         family = int(item.get("Family", 4))
         raw_dns = item.get("Dns") or []
         if isinstance(raw_dns, str):
@@ -182,11 +189,17 @@ def parse_win_uplink_json(raw):
                 v6.append(str(addr))
         if raw_dns and not (v4 or v6) and any(_is_virtual_ip(s) for s in raw_dns):
             virtual = True
-        candidates.append((virtual, family != 4, metric, alias, v4 or v6))
+        candidates.append((virtual, family != 4, metric, alias, v4 or v6, ifindex))
     if not candidates:
-        return None, []
+        return None, [], None
     candidates.sort()
-    _, _, _, alias, dns = candidates[0]
+    _, _, _, alias, dns, ifindex = candidates[0]
+    return alias, dns, ifindex
+
+
+def parse_win_uplink_json(raw):
+    """Pick the best physical default route adapter and DNS list from CIM JSON output."""
+    alias, dns, _ = _parse_win_uplink_details(raw)
     return alias, dns
 
 
@@ -202,7 +215,7 @@ def win_uplink_and_dns():
         "$dns = (Get-DnsClientServerAddress -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue).ServerAddresses; "
         "$fam = if ($r.DestinationPrefix -eq '0.0.0.0/0') { 4 } else { 6 }; "
         "[PSCustomObject]@{ Alias=$a.Name; Description=$a.InterfaceDescription; NextHop=$r.NextHop; "
-        "Metric=([int]$r.RouteMetric + [int]$r.InterfaceMetric); "
+        "IfIndex=[int]$r.InterfaceIndex; Metric=([int]$r.RouteMetric + [int]$r.InterfaceMetric); "
         "Family=$fam; Dns=@($dns) } } }; "
         "$out | ConvertTo-Json -Compress -Depth 3"
     )
@@ -213,10 +226,21 @@ def win_uplink_and_dns():
             stderr=subprocess.DEVNULL, **popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None, []
-    return parse_win_uplink_json(raw)
+    alias, dns, ifindex = _parse_win_uplink_details(raw)
+    if alias:
+        _WIN_UPLINK_CACHE.update(alias=alias, ifindex=ifindex, dns=list(dns), ts=time.monotonic())
+    return alias, dns
 
 
-def _dns_query_udp(host, server, qtype, timeout=2.5):
+def _win_uplink_ifindex():
+    now = time.monotonic()
+    if _WIN_UPLINK_CACHE["ifindex"] and now - _WIN_UPLINK_CACHE["ts"] < 60:
+        return _WIN_UPLINK_CACHE["ifindex"]
+    win_uplink_and_dns()
+    return _WIN_UPLINK_CACHE["ifindex"]
+
+
+def _dns_query_udp(host, server, qtype, timeout=2.5, ifindex=None):
     tid = secrets.randbelow(65536)
     labels = host.rstrip(".").encode("idna").split(b".")
     if not labels or any(not part or len(part) > 63 for part in labels):
@@ -226,6 +250,16 @@ def _dns_query_udp(host, server, qtype, timeout=2.5):
     af = socket.AF_INET6 if ":" in server else socket.AF_INET
     with socket.socket(af, socket.SOCK_DGRAM) as sock:
         sock.settimeout(timeout)
+        if IS_WINDOWS and ifindex:
+            try:
+                if af == socket.AF_INET:
+                    # Windows IP_UNICAST_IF (31) expects interface index in network byte order.
+                    sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", int(ifindex)))
+                else:
+                    # Windows IPV6_UNICAST_IF (31) expects interface index in host byte order.
+                    sock.setsockopt(socket.IPPROTO_IPV6, 31, struct.pack("I", int(ifindex)))
+            except OSError:
+                pass
         sock.sendto(packet, (server, 53))
         data, _ = sock.recvfrom(4096)
     if len(data) < 12:
@@ -280,17 +314,26 @@ def _usable_relay_ip(text):
 
 
 def win_resolve_host(host, dns_servers=None, timeout=2.5):
-    """Resolve host via physical uplink DNS first to bypass Fake-IP TUN adapters."""
+    """Resolve host via physical uplink DNS bound with IP_UNICAST_IF to bypass Fake-IP TUN adapters."""
     direct = _usable_relay_ip(host)
     if direct:
         return direct
+    ifindex = _win_uplink_ifindex() if IS_WINDOWS else None
     servers = list(dns_servers or ())
     if not servers:
-        _, servers = win_uplink_and_dns()
+        if _WIN_UPLINK_CACHE["dns"]:
+            servers = list(_WIN_UPLINK_CACHE["dns"])
+        else:
+            _, servers = win_uplink_and_dns()
+            ifindex = _WIN_UPLINK_CACHE["ifindex"]
+    if ifindex:
+        for fallback in ("223.5.5.5", "119.29.29.29"):
+            if fallback not in servers:
+                servers.append(fallback)
     for server in servers:
         for qtype in (1, 28):
             try:
-                for candidate in _dns_query_udp(host, server, qtype, timeout=timeout):
+                for candidate in _dns_query_udp(host, server, qtype, timeout=timeout, ifindex=ifindex):
                     usable = _usable_relay_ip(candidate)
                     if usable:
                         return usable
