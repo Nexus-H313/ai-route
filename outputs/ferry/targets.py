@@ -34,6 +34,21 @@ DEFAULT_PRESET = "gemini"
 ENDPOINT_SLOTS = ("primary", "secondary")
 LEGACY_ENDPOINT_SLOTS = ("gemini", "antigravity")
 
+# Officially unsupported ISO 3166-1 alpha-2 territories checked before latency ranking.
+_COMMON_UNSUPPORTED_COUNTRIES = frozenset({"CN", "HK", "MO", "RU", "BY", "CU", "IR", "KP", "SY"})
+UNSUPPORTED_COUNTRIES = {
+    "gemini": _COMMON_UNSUPPORTED_COUNTRIES,
+    "claude": _COMMON_UNSUPPORTED_COUNTRIES | frozenset({"AF"}),
+    "openai": _COMMON_UNSUPPORTED_COUNTRIES | frozenset({"AF", "VE"}),
+}
+
+
+def is_country_supported(preset, country):
+    """Return False when an exit country is officially unsupported for the given AI preset."""
+    if not country:
+        return True
+    return str(country).strip().upper() not in UNSUPPORTED_COUNTRIES.get(preset, _COMMON_UNSUPPORTED_COUNTRIES)
+
 
 def slot_values(row):
     """Read the two endpoint values from canonical or legacy keys, or None if incomplete."""

@@ -180,4 +180,96 @@ class RegionTests(unittest.TestCase):
         with patch.object(routes, "_takeover_covers_antigravity", return_value=True):
             self.assertTrue(routes.record_region_refusal(now))
 
+    def test_unsupported_country_blocked_before_latency_ranking(self):
+        self.assertFalse(targets.is_country_supported("gemini", "HK"))
+        self.assertFalse(targets.is_country_supported("gemini", "CN"))
+        self.assertFalse(targets.is_country_supported("claude", "MO"))
+        self.assertFalse(targets.is_country_supported("openai", "RU"))
+        self.assertTrue(targets.is_country_supported("gemini", "SG"))
+        self.assertTrue(targets.is_country_supported("gemini", "JP"))
+        self.assertTrue(targets.is_country_supported("gemini", None))
+
+        f = harness.TargetTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        # Make current node A ("HK") much faster than B ("SG"), with 100% healthy anonymous probes.
+        codes = {"A": "HK", "B": "SG"}
+        latencies = {"A": 0.05, "B": 0.55}
+
+        def fake_measure(nodes, *, on_result=None, rounds=1, locate=(), **kw):
+            for _ in range(rounds):
+                for name in nodes:
+                    lat = latencies.get(name, 0.5)
+                    row = {"node": name, "gemini": {"ok": True, "seconds": lat},
+                           "antigravity": {"ok": True, "seconds": lat},
+                           "transport": {"retrans": 0, "segs": 100}}
+                    if name in locate and name in codes:
+                        row["country"] = codes[name]
+                    on_result(row)
+
+        with patch.object(routes.probe, "measure", side_effect=fake_measure):
+            f.scan(force=True)
+        report = routes.read_report("gemini")
+        self.assertEqual(report["current"], "B")
+        self.assertNotEqual(report.get("standby"), "A")
+        by_name = {r["name"]: r for r in report["table"]}
+        self.assertFalse(by_name["A"]["ready"])
+        self.assertEqual(by_name["A"]["error"], "region-unsupported")
+        self.assertEqual(routes.row_status(by_name["A"]), "不支持地区")
+
+    def test_repeated_model_refusal_escalates_backoff_and_resets_on_new_signature(self):
+        f = harness.TargetTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.scan(force=True, observe=True)
+        node = f.current
+        t0 = 1_800_000_000.0
+
+        def emit_refusal(ts):
+            routes.save_json("recent-connections.json", {"rows": [{
+                "app": "Antigravity", "basis": "process",
+                "host": "daily-cloudcode-pa.googleapis.com",
+                "group": "Gemini", "started": ts - 2, "last": ts, "route": node,
+            }]})
+            with patch.object(routes.time, "time", return_value=ts):
+                return routes.record_region_refusal(ts)
+
+        # 1st refusal -> 1 hour
+        self.assertTrue(emit_refusal(t0))
+        rec = routes.read_json(routes.scoped_file("model-region", "gemini"))["routes"][node]
+        self.assertEqual(rec["strikes"], 1)
+        self.assertEqual(rec["until"], t0 + 3600)
+
+        # Duplicate retry within 120s is deduplicated and does not inflate strikes
+        self.assertFalse(emit_refusal(t0 + 15))
+        rec = routes.read_json(routes.scoped_file("model-region", "gemini"))["routes"][node]
+        self.assertEqual(rec["strikes"], 1)
+
+        # 2nd refusal after 1h expires -> escalates to 6 hours
+        t1 = t0 + 3700
+        self.assertTrue(emit_refusal(t1))
+        rec = routes.read_json(routes.scoped_file("model-region", "gemini"))["routes"][node]
+        self.assertEqual(rec["strikes"], 2)
+        self.assertEqual(rec["until"], t1 + 6 * 3600)
+
+        # 3rd refusal after 6h expires -> escalates to 24 hours
+        t2 = t1 + 6 * 3600 + 100
+        self.assertTrue(emit_refusal(t2))
+        rec = routes.read_json(routes.scoped_file("model-region", "gemini"))["routes"][node]
+        self.assertEqual(rec["strikes"], 3)
+        self.assertEqual(rec["until"], t2 + 24 * 3600)
+
+        # Changing node signature resets strike count back to 1
+        report_file = routes.scoped_file("report", "gemini")
+        report = routes.read_json(report_file)
+        for row in report["table"]:
+            if row["name"] == node:
+                row["signature"] = "new-server-signature"
+        routes.save_json(report_file, report)
+        t3 = t2 + 300
+        self.assertTrue(emit_refusal(t3))
+        rec = routes.read_json(routes.scoped_file("model-region", "gemini"))["routes"][node]
+        self.assertEqual(rec["strikes"], 1)
+        self.assertEqual(rec["until"], t3 + 3600)
+
 if __name__=="__main__": unittest.main()

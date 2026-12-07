@@ -44,7 +44,8 @@ def duration(value):
 
 def error_text(code):
     names = {"timeout": "超时", "connect": "连接失败", "tls": "TLS 握手失败",
-             "challenge": "出现验证页面", "region-block": "地区受限", "unexpected-page": "返回了其他页面",
+             "challenge": "出现验证页面", "region-block": "地区受限",
+             "region-unsupported": "不支持地区", "unexpected-page": "返回了其他页面",
              "unexpected-auth-response": "认证入口返回内容异常", "empty-reply": "未收到响应",
              "unsupported-node-config": "当前内核不支持该节点配置"}
     return " / ".join(names.get(part, part) for part in code.split(" / "))

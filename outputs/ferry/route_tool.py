@@ -60,12 +60,14 @@ from storage import (
     valid_preference,
 )
 import subscription
-from targets import LEGACY_ENDPOINT_SLOTS, PRESETS, slot_errors, slot_values
+from targets import LEGACY_ENDPOINT_SLOTS, PRESETS, is_country_supported, slot_errors, slot_values
 
 SHORTLIST = 4
 WORKERS = 4
 TIMEOUT = 8
 ENDPOINTS = LEGACY_ENDPOINT_SLOTS
+REGION_BLOCK_DURATIONS = (3600, 6 * 3600, 24 * 3600)
+REGION_STRIKE_WINDOW = 48 * 3600
 
 
 class TargetChanged(Exception):
@@ -224,13 +226,27 @@ def record_region_refusal(stamp, max_age=120):
         file = scoped_file("model-region", "gemini")
         previous = read_json(file)
         records = previous.get("routes", {}) if previous.get("context") == report["context"] else {}
-        records = {k:v for k,v in records.items() if v["until"] > now}
-        if (records.get(node, {}).get("signature") == entry["signature"]
-                and records[node]["until"] > now + 3480):
+        kept = {}
+        for k, v in records.items():
+            last_seen = v.get("last", v.get("until", 0) - REGION_BLOCK_DURATIONS[0])
+            if v.get("until", 0) > now or now - last_seen <= REGION_STRIKE_WINDOW:
+                kept[k] = v
+        prev = kept.get(node, {})
+        same_sig = prev.get("signature") == entry["signature"]
+        prev_last = prev.get("last", prev.get("until", 0) - REGION_BLOCK_DURATIONS[0]) if same_sig else 0
+        if same_sig and prev.get("until", 0) > now and now - prev_last < 120:
             return False
-        records[node] = {"until":stamp + 3600, "signature":entry["signature"]}
-        save_json(file, {"context":report["context"], "routes":records})
+        strikes = (int(prev.get("strikes", 1)) + 1) if same_sig else 1
+        duration = REGION_BLOCK_DURATIONS[min(strikes - 1, len(REGION_BLOCK_DURATIONS) - 1)]
+        kept[node] = {"until": stamp + duration, "signature": entry["signature"],
+                      "strikes": strikes, "last": stamp}
+        save_json(file, {"context": report["context"], "routes": kept})
     return True
+
+
+def unsupported_region_nodes(countries, preset):
+    """Gate 1: nodes whose exit country is officially unsupported for this AI preset."""
+    return {name for name, code in countries.items() if not is_country_supported(preset, code)}
 
 
 def region_peers(countries, current):
@@ -454,8 +470,10 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     owners = getattr(inventory, "owners", None)
     countries = fresh_countries(state, time.time())
     peers = region_peers(countries, inventory.current)
-    blocked = region_blocks(state, time.time()) if preset == "gemini" else set()
-    avoid_region = blocked_region_nodes(countries, blocked)
+    model_blocked = region_blocks(state, time.time()) if preset == "gemini" else set()
+    country_blocked = unsupported_region_nodes(countries, preset)
+    blocked = model_blocked | country_blocked
+    avoid_region = blocked_region_nodes(countries, model_blocked) | country_blocked
     pool = {n:cfg for n,cfg in inventory.nodes.items() if n not in blocked or n == inventory.current}
     prefer_peers = set() if inventory.current in avoid_region else peers
     candidates = shortlist(state["history"], pool, inventory.current, preset, owners, prefer_peers, avoid_region)
@@ -488,10 +506,14 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
         diversity = relay_preference(inventory.nodes, owners, active)
         countries = fresh_countries(state, now)
         peers = region_peers(countries, active)
-        blocked = region_blocks(state, now) if preset == "gemini" else set()
-        avoid_region = blocked_region_nodes(countries, blocked)
+        model_blocked = region_blocks(state, now) if preset == "gemini" else set()
+        country_blocked = unsupported_region_nodes(countries, preset)
+        blocked = model_blocked | country_blocked
+        avoid_region = blocked_region_nodes(countries, model_blocked) | country_blocked
         for row in table:
-            if row["name"] in blocked:
+            if row["name"] in country_blocked:
+                row.update(ready=False, error="region-unsupported")
+            elif row["name"] in model_blocked:
                 row.update(ready=False, error="region-block")
         if blocked:
             table.sort(key=table_order)

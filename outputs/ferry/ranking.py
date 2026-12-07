@@ -239,8 +239,8 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
                                    -x[1].success_rate, -x[1].samples, x[0]))
     if model_refused:
         if candidates:
-            return Decision(candidates[0][0], "Antigravity 模型请求被地区限制，切换到已复核的候选", stats)
-        return stay("Antigravity 模型请求被地区限制，暂未找到已复核的可用备线")
+            return Decision(candidates[0][0], "当前线路地区不受支持或被地区限制，切换到已复核的候选", stats)
+        return stay("当前线路地区不受支持或被地区限制，暂未找到已复核的可用备线")
     if not candidates:
         return stay("尊重手动选线，暂缓自动切换" if manual_hold else "没有同时满足近期双端成功、响应耗时和入口重传条件的备选线路")
     if outage:
