@@ -267,11 +267,11 @@ class WindowsPlatformTest(unittest.TestCase):
         with patch.object(platform_ops, "IS_WINDOWS", True):
             self.assertIn("--minimized", platform_ops.autostart_command())
             self.assertEqual(
-                platform_ops._normalize_win_app_name(r"C:\Users\u\AppData\Local\Programs\Antigravity\resources\language_server.exe"),
+                platform_ops.win_app_name(r"C:\Users\u\AppData\Local\Programs\Antigravity\resources\language_server.exe"),
                 "Antigravity",
             )
-            self.assertEqual(platform_ops._normalize_win_app_name(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), "Chrome")
-            self.assertEqual(platform_ops._normalize_win_app_name(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"), "Edge")
+            self.assertEqual(platform_ops.win_app_name(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), "Chrome")
+            self.assertEqual(platform_ops.win_app_name(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"), "Edge")
 
             self.assertTrue(win_updater.auto_check_enabled())
             self.assertTrue(win_updater.should_auto_check(now=1_700_000_000))
@@ -357,6 +357,26 @@ class QtGuiSmokeTest(unittest.TestCase):
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp))
         self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp) / "ferry"))
+
+    def test_qt_displays_region_refusal_even_with_successful_anonymous_probes(self):
+        import qt_app
+        now = time.time()
+        row = {"name":"node", "samples":6, "rate":1.0, "score":0.3, "primary":0.3,
+               "secondary":0.2, "ready":False, "error":"region-block"}
+        storage.save_json("report.json", {"preset":"gemini", "checked":now, "current":"node",
+                          "last_full":now, "line_count":1, "table":[row]})
+        with patch.object(qt_app.power, "managed_unit", return_value=None):
+            win = qt_app.FerryMainWindow()
+            try:
+                win.open_service("gemini")
+                page = win.service_page
+                self.assertIn("地区受限", page.mode_chip.text())
+                self.assertIn("地区受限", page.table.item(0,1).text())
+            finally:
+                win.timer.stop()
+                if win.tray is not None:
+                    win.tray.hide()
+                win.close()
 
     def test_qt_main_window_navigates_all_pages_and_renders_report(self):
         import qt_app

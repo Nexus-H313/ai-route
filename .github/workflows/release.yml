@@ -180,6 +180,7 @@ jobs:
             work/test_route_ranking.py `
             work/test_route_shortlist.py `
             work/test_model_faults.py `
+            work/test_model_region.py `
             work/test_pool_faults.py `
             work/test_subscription_stats.py `
             work/test_browser_checks.py

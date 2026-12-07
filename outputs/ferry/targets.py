@@ -88,6 +88,10 @@ def _page_text(body):
 
 
 def _restriction(text):
+    if ("user location is not supported for the api use" in text or
+            re.search(r"gemini\s*(?:目前|目前尚|暂时|暫時|尚)?\s*(?:不支持|不支援|尚未支援)"
+                      r"\s*(?:您|你)所在的?地[区區]", text)):
+        return "region-block"
     if any(s in text for s in ("unsupported_country_region_territory",
                                "not supported in your country", "not supported in your region",
                                "not available in your country", "not available in your region",
@@ -122,7 +126,7 @@ def validate(endpoint, code, content_type, body):
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError):
             pass
-        if code == 403:
+        if code in (400, 403):
             restriction = _restriction(body[:8192].decode("utf-8", errors="replace").casefold())
             if restriction:
                 return restriction

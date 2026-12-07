@@ -193,7 +193,7 @@ def _paired_transport(candidate_rows, base_rows):
 
 
 def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, diversity=None,
-           stable_primary=False, failover_only=False, same_region=()):
+           stable_primary=False, failover_only=False, same_region=(), blocked=()):
     """Return a suggested switch without mutating measurements or the selector.
 
     history[name] stores dicts with ts and either primary/secondary or legacy
@@ -214,7 +214,8 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
         return stay("当前线路缺少近期对照，继续采样")
     base_rows = rows[current]
     outage = all(not _ok(r) and now - r["ts"] <= FRESH_SECONDS for r in base_rows[-2:])
-    if failover_only and not outage:
+    model_refused = current in blocked
+    if failover_only and not outage and not model_refused:
         if now < manual_until:
             return stay("尊重手动选线，暂缓自动切换")
         return stay("保留当前主线，连续两轮有入口失败时才自动换线")
@@ -222,18 +223,22 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
     high_retrans = base.transport_level == "high"
     slow_base = base.tail_seconds is not None and base.tail_seconds > SLOW_TAIL_SECONDS
     manual_hold = now < manual_until
-    if (not outage and not manual_hold and not slow_base
+    if (not model_refused and not outage and not manual_hold and not slow_base
             and not (established and high_retrans)
             and last_switch > 0 and now - last_switch < DWELL_SECONDS):
         return stay("当前线路处于 30 分钟最短驻留期")
-    candidates = [(name, s) for name, s in stats.items() if name != current
+    candidates = [(name, s) for name, s in stats.items() if name != current and name not in blocked
                   and (s.ready or (outage and s.service_ready))
                   and abs(s.last_ts - base.last_ts) <= PAIR_GAP_SECONDS]
-    prefer_low = outage or base.transport_level == "high"
+    prefer_low = model_refused or outage or base.transport_level == "high"
     path_order = diversity if outage and diversity else {}
     candidates.sort(key=lambda x: (not x[1].ready, x[0] not in same_region, path_order.get(x[0], (False, False)),
                                    prefer_low and x[1].transport_level != "low", x[1].score,
                                    -x[1].success_rate, -x[1].samples, x[0]))
+    if model_refused:
+        if candidates:
+            return Decision(candidates[0][0], "Antigravity 模型请求被地区限制，切换到已复核的候选", stats)
+        return stay("Antigravity 模型请求被地区限制，暂未找到已复核的可用备线")
     if not candidates:
         return stay("尊重手动选线，暂缓自动切换" if manual_hold else "没有同时满足近期双端成功、响应耗时和入口重传条件的备选线路")
     if outage:

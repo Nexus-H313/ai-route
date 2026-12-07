@@ -173,6 +173,47 @@ def fresh_countries(state, now):
             if entry.get("country") and 0 <= now - entry["checked"] <= 6 * 3600}
 
 
+def region_blocks(state, now):
+    records = read_json(scoped_file("model-region", "gemini"))
+    if records.get("context") != state.get("context"):
+        return set()
+    return {name for name, item in records.get("routes", {}).items()
+            if item["until"] > now and item["signature"] == state.get("signatures", {}).get(name)}
+
+
+def record_region_refusal(stamp, max_age=120):
+    """Attribute the actual model denial to a recently observed client connection.
+    After a switch both egresses may still own live flows; never guess a winner.
+    """
+    now = time.time()
+    if not 0 <= now - stamp <= max_age:
+        return False
+    history = read_json("recent-connections.json")
+    routes = {row.get("route") for row in history.get("rows", [])
+              if row.get("app") == "Antigravity" and row.get("basis") == "process"
+              and row.get("host") in ("daily-cloudcode-pa.googleapis.com","cloudcode-pa.googleapis.com")
+              and row.get("group") == "Gemini" and row.get("started", now) <= stamp + 1
+              and abs(row.get("last", 0) - stamp) <= 8}
+    if len(routes) != 1:
+        return False
+    node = routes.pop()
+    with settings_lock():
+        report = read_json(scoped_file("report", "gemini"))
+        entry = next((r for r in report.get("table", []) if r["name"] == node), {})
+        if not report.get("context") or not entry.get("signature"):
+            return False
+        file = scoped_file("model-region", "gemini")
+        previous = read_json(file)
+        records = previous.get("routes", {}) if previous.get("context") == report["context"] else {}
+        records = {k:v for k,v in records.items() if v["until"] > now}
+        if (records.get(node, {}).get("signature") == entry["signature"]
+                and records[node]["until"] > now + 3480):
+            return False
+        records[node] = {"until":stamp + 3600, "signature":entry["signature"]}
+        save_json(file, {"context":report["context"], "routes":records})
+    return True
+
+
 def region_peers(countries, current):
     country = countries.get(current)
     return {n for n, code in countries.items() if code == country} if country else set()
@@ -381,12 +422,14 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     owners = getattr(inventory, "owners", None)
     countries = fresh_countries(state, time.time())
     peers = region_peers(countries, inventory.current)
-    candidates = shortlist(state["history"], inventory.nodes, inventory.current, preset, owners, peers)
+    blocked = region_blocks(state, time.time()) if preset == "gemini" else set()
+    pool = {n:cfg for n,cfg in inventory.nodes.items() if n not in blocked or n == inventory.current}
+    candidates = shortlist(state["history"], pool, inventory.current, preset, owners, peers)
     if dial_fault and not (peers - {inventory.current}) and isinstance(inventory, subscription.Inventory):
         report = read_json(scoped_file("report", preset))
         standby = report.get("standby")
         if (report.get("context") == state["context"] and report.get("current") == inventory.current
-                and standby and standby != inventory.current and standby in inventory.nodes
+                and standby and standby != inventory.current and standby in pool
                 and time.time() - report.get("checked", 0) <= ranking.PAIR_GAP_SECONDS):
             candidates = [inventory.current, standby]
     phase = "Antigravity 连接异常，复测当前与候选线路" if fault else "复核当前与候选线路"
@@ -411,9 +454,15 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
         diversity = relay_preference(inventory.nodes, owners, active)
         countries = fresh_countries(state, now)
         peers = region_peers(countries, active)
+        blocked = region_blocks(state, now) if preset == "gemini" else set()
+        for row in table:
+            if row["name"] in blocked:
+                row.update(ready=False, error="region-block")
+        if blocked:
+            table.sort(key=table_order)
         decision = ranking.decide(state["history"], candidates, active, now, diversity=diversity,
                                   last_switch=state["last_switch"], manual_until=state["manual_until"],
-                                  same_region=peers, failover_only=False)
+                                  same_region=peers, failover_only=False, blocked=blocked)
         reason = decision.reason
         switch_error = ""
         if paused() or observe:
@@ -470,7 +519,7 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
             paths = {name: (str(cfg.get("server", "")).casefold().rstrip(".") == relay, True)
                      for name, cfg in inventory.nodes.items()}
         peers = region_peers(countries, primary)
-        view["standby"] = standby_for(decision.stats, paths, primary, peers) if primary in inventory.nodes else None
+        view["standby"] = standby_for({n:m for n,m in decision.stats.items() if n not in blocked}, paths, primary, peers) if primary in inventory.nodes else None
         for row in table:
             row["signature"] = state["signatures"][row["name"]]
             row["country"] = countries.get(row["name"])
@@ -638,16 +687,25 @@ def watch_faults(stop=None):
         watch_key = "independent" if independent else generation
         if not generation or (generation[0] != "gemini" and not independent) or not prefs["fault_checks"]:
             tail = watched = None
+            pending_region = 0
         elif watch_key != watched:
+            pending_region = 0
             tail = ModelFaultTail()
             watched = watch_key
             next_check = 0
-        elif tail.poll() and time.monotonic() >= next_check:
-            next_check = time.monotonic() + 120
-            try:
-                run_scan(fault_generation=generation, pool_target="gemini" if independent else None)
-            except (control.ControlError, RuntimeError, OSError, ValueError) as err:
-                print(f"Antigravity 快速复测未完成（{type(err).__name__}）", file=sys.stderr, flush=True)
+        else:
+            events = tail.poll()
+            if "region-block" in events:
+                pending_region = tail.region_time
+            matched = pending_region and record_region_refusal(pending_region)
+            if matched or (pending_region and time.time() - pending_region > 15):
+                pending_region = 0
+            if matched or (any(e != "region-block" for e in events) and time.monotonic() >= next_check):
+                next_check = time.monotonic() + 120
+                try:
+                    run_scan(fault_generation=generation, pool_target="gemini" if independent else None)
+                except (control.ControlError, RuntimeError, OSError, ValueError) as err:
+                    print(f"Antigravity 快速复测未完成（{type(err).__name__}）", file=sys.stderr, flush=True)
         if independent:
             now = time.time()
             cadence = prefs["review_seconds"]

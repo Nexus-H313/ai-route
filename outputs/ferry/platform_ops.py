@@ -351,14 +351,15 @@ def win_resolve_host(host, dns_servers=None, timeout=2.5):
     raise socket.gaierror(f"unable to resolve physical IP for {host}")
 
 
-def _normalize_win_app_name(path):
+def win_app_name(path):
     win_path = PureWindowsPath(path or "")
     base = win_path.name
     if base.lower().endswith(".exe"):
         base = base[:-4]
     if not base:
         return ""
-    if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in win_path.parts):
+    if any(p.casefold() in ("antigravity", "antigravity ide") or p.casefold().startswith("antigravity-")
+           for p in win_path.parts):
         return "Antigravity"
     return {
         "codex": "Codex",
@@ -377,6 +378,14 @@ def win_local_apps(port, compat_port=7890):
     try:
         iphlpapi = ctypes.WinDLL("iphlpapi")
         kernel32 = ctypes.WinDLL("kernel32")
+        # These APIs take pointer-sized handles, including on 64-bit Windows.
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
     except OSError:
         return {}
 
@@ -449,7 +458,7 @@ def win_local_apps(port, compat_port=7890):
             continue
         local_ip = socket.inet_ntoa(row.dwLocalAddr.to_bytes(4, "little"))
         local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
-        name = _normalize_win_app_name(process_path(row.dwOwningPid))
+        name = win_app_name(process_path(row.dwOwningPid))
         if name:
             apps[(local_ip, local_port)] = (name, "process")
 
@@ -466,7 +475,7 @@ def win_local_apps(port, compat_port=7890):
         local_v6 = ipaddress.IPv6Address(bytes(row.ucLocalAddr))
         local_ip = str(local_v6.ipv4_mapped or local_v6)
         local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
-        name = _normalize_win_app_name(process_path(row.dwOwningPid))
+        name = win_app_name(process_path(row.dwOwningPid))
         if name:
             apps[(local_ip, local_port)] = (name, "process")
 

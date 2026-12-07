@@ -32,6 +32,8 @@ PROC = re.compile(r'\("([^"]+)",pid=(\d+),')
 
 
 def app_name(path, fallback=""):
+    if platform_ops.IS_WINDOWS:
+        return platform_ops.win_app_name(path or fallback)
     name = os.path.basename(path or fallback)
     if not name:
         return ""

@@ -117,6 +117,8 @@ def change_time(value):
 
 
 def row_status(row):
+    if "region-block" in (row.get("error") or "").split(" / "):
+        return "地区受限"
     if row.get("transport_level") == "high":
         return "失败 · 高重传" if row.get("error") else "连续高重传"
     if not row["samples"]:

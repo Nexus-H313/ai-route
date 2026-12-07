@@ -20,6 +20,11 @@ PREFIX = (
     r"\s+(\d+) "
 )
 RUNNER = re.compile(PREFIX + r"run\.go:\d+\] Run: attempt \d+ failed \(")
+REGION = re.compile(
+    PREFIX + r"errorreport\.go:\d+\] (?:agent executor error: )?generating and executing: "
+    r"transport error \(InvalidArgument, HTTP 400\): User location is not supported for the API use\b",
+    re.IGNORECASE,
+)
 TOKEN = re.compile(
     PREFIX + r'server\.go:\d+\] Failed to get OAuth token: failed to compute token: '
     r'Post "https://oauth2\.googleapis\.com/token": '
@@ -54,6 +59,9 @@ def _transport_reason(reason):
 
 
 def _classify(line):
+    region = REGION.match(line)
+    if region:
+        return region, "region-block"
     match = TOKEN.match(line)
     if match:
         code = _transport_reason(line[match.end():])
@@ -105,6 +113,7 @@ class ModelFaultTail:
     def __init__(self, path=None):
         self.path = Path(path) if path is not None else DEFAULT_LOG
         self.started = time.time()
+        self.region_time = 0
         self.cursor = None
         self.discard_prefix = False
         self.seen = deque(maxlen=256)
@@ -160,7 +169,7 @@ class ModelFaultTail:
                 continue
             if not record or len(record) > MAX_LINE:
                 continue
-            line = record.decode("utf-8", errors="replace")
+            line = record.decode("utf-8", errors="replace").rstrip("\r")
             match, reason = _classify(line)
             if reason is None:
                 continue
@@ -170,5 +179,7 @@ class ModelFaultTail:
             key = (ts, match[3], reason)
             if key not in self.seen:
                 self.seen.append(key)
+                if reason == "region-block":
+                    self.region_time = max(self.region_time, ts)
                 reasons.append(reason)
         return reasons
