@@ -222,9 +222,11 @@ class ManagementView:
     def __init__(self, change_source, remove_source, core_action, desktop_action):
         self.change_source = change_source
         self.remove_source = remove_source
+        self.desktop_action = desktop_action
         self.busy = False
         self.refreshing = set()
         self.row_actions = {}
+        self._client_issues_sig = None
         self.sources_page, body = page("订阅管理")
         add = card()
         add_head = Gtk.Box(spacing=10)
@@ -304,8 +306,13 @@ class ManagementView:
 
         desktop = card()
         desktop.pack_start(text("系统代理与分流", "route-title"), False, False, 0)
+        takeover_row = Gtk.Box(spacing=10)
         self.desktop_status = text("", "route-muted")
-        desktop.pack_start(self.desktop_status, False, False, 0)
+        takeover_row.pack_start(self.desktop_status, True, True, 0)
+        self.takeover = button("接管 AI 连接", lambda *_: desktop_action("takeover"), primary=True)
+        self.takeover.set_tooltip_text("启用系统级接管；已启用时立即检查。保留运行中的应用和会话。")
+        takeover_row.pack_end(self.takeover, False, False, 0)
+        desktop.pack_start(takeover_row, False, False, 0)
         desktop.pack_start(Gtk.Separator(), False, False, 0)
         controls = Gtk.Box(spacing=10)
         controls.pack_start(text("非大陆流量跟随"), False, False, 0)
@@ -318,6 +325,10 @@ class ManagementView:
         controls.pack_start(self.follow, False, False, 0)
         desktop.pack_start(controls, False, False, 0)
         self.desktop_busy = False
+        self.client_alerts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.client_alerts.set_no_show_all(True)
+        self.client_alerts.set_visible(False)
+        desktop.pack_start(self.client_alerts, False, False, 0)
         self.desktop_feedback = feedback_label()
         desktop.pack_start(self.desktop_feedback, False, False, 0)
         network.pack_start(desktop, False, False, 0)
@@ -506,6 +517,33 @@ class ManagementView:
         self.proxy_mode.set_text("独立订阅 · HTTP / SOCKS5" if enabled else "独立订阅 · 尚未启用")
         self.address.set_text(address)
         self.copy.set_sensitive(available)
+
+    def set_client_issues(self, issues, busy=False):
+        sig = (
+            bool(busy),
+            tuple((i["app_id"], i["summary"], bool(i.get("wrapper_warning"))) for i in issues),
+        )
+        if sig == self._client_issues_sig:
+            return
+        self._client_issues_sig = sig
+        for child in self.client_alerts.get_children():
+            child.destroy()
+        for issue in issues:
+            row = style(Gtk.Box(spacing=10), "route-warning")
+            label = text(issue["summary"])
+            row.pack_start(label, True, True, 0)
+            if not issue.get("wrapper_warning"):
+                app_id = issue["app_id"]
+                btn = button(
+                    f"带代理重启 {issue['label']}",
+                    lambda _, aid=app_id: self.desktop_action("restart-client", aid),
+                )
+                btn.set_valign(Gtk.Align.CENTER)
+                btn.set_sensitive(not busy)
+                row.pack_end(btn, False, False, 0)
+            row.show_all()
+            self.client_alerts.pack_start(row, False, False, 0)
+        self.client_alerts.set_visible(bool(issues))
 
     def copy_address(self, *_):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)

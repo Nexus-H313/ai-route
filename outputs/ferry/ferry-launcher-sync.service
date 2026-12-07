@@ -1,5 +1,5 @@
 [Unit]
-Description=Synchronize the Antigravity desktop launcher with Ferry
+Description=Synchronize managed AI desktop client launchers with Ferry
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 "%h/.local/share/ferry/desktop_client.py" sync

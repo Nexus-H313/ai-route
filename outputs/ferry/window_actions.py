@@ -7,6 +7,7 @@ import time
 
 from gi.repository import Gio, GLib, Gtk
 
+import desktop_client
 import route_tool
 import subscription
 import system_proxy
@@ -69,7 +70,18 @@ class WindowActionsMixin:
             else:
                 status = {"starting": "代理正在启动", "stopping": "代理正在停止", "restarting": "内核正在自动重启"}.get(
                     self.power_state, "正在确认内核状态")
+            coverage = desktop_client.network_takeover(subscription.proxy_port()) if ready else {}
+            status += ("\nAI 系统接管已生效" if coverage else
+                       "\nAI 系统接管等待代理启动" if not ready else "\nAI 系统接管未确认")
+            view.takeover.set_sensitive(bool(ready and not view.desktop_busy and not view.core_busy and not view.busy))
             view.desktop_status.set_text(status)
+            client_issues = []
+            if powered and stamp and desktop_state == "on":
+                try:
+                    client_issues = desktop_client.audit_running_clients(subscription.proxy_port())
+                except Exception:
+                    client_issues = []
+            view.set_client_issues(client_issues, busy=view.desktop_busy)
             view.follow.set_sensitive(bool(idle and ready))
             with view.follow.handler_block(view.follow_handler):
                 view.follow.set_active_id(subscription.general_follow())
@@ -178,7 +190,8 @@ class WindowActionsMixin:
         if view.desktop_busy or not action:
             return
         view.desktop_busy = True
-        view.desktop_feedback.set_text("正在更新代理设置…")
+        messages = {"restart-client":"正在带代理重启客户端…", "takeover":"正在检查 AI 接管服务…"}
+        view.desktop_feedback.set_text(messages.get(action, "正在更新代理设置…"))
         self.refresh_management()
 
         def finish(message):

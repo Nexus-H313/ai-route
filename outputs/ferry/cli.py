@@ -65,8 +65,10 @@ def main(routes):
     p.add_argument("--name", help="添加时填写备注，更新或移除时指定订阅名称")
     p.add_argument("--all", action="store_true", help="import-clash 时导入本机所有远程订阅")
     p = sub.add_parser("desktop", help="Linux / Windows 系统代理与非大陆流量分流")
-    p.add_argument("action", choices=("status", "on", "off", "follow", "guard"))
+    p.add_argument("action", choices=("status", "on", "off", "follow", "guard", "sync-launchers", "restart-client", "takeover"))
     p.add_argument("--preset", **preset_arg)
+    p.add_argument("--client", choices=("codex", "antigravity", "claude", "vscode", "cursor"),
+                   help="restart-client 时指定要带代理重启的桌面客户端")
     p = sub.add_parser("core", help="独立代理双内核复测与切换")
     p.add_argument("action", choices=("status", "compare", "use", "restore"))
     p.add_argument("--preset", **preset_arg)
@@ -97,8 +99,11 @@ def main(routes):
     if args.command == "desktop":
         if bool(args.preset) != (args.action == "follow"):
             parser.error("desktop follow 需要用 --preset 指定 AI 线路")
+        if bool(args.client) != (args.action == "restart-client"):
+            parser.error("desktop restart-client 需要用 --client 指定桌面客户端")
         try:
-            print(routes.desktop_operation(args.action, args.preset))
+            target = args.client if args.action == "restart-client" else args.preset
+            print(routes.desktop_operation(args.action, target))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as err:
             print(str(err) if isinstance(err, RuntimeError) else "桌面代理操作失败。", file=sys.stderr)
             return 1

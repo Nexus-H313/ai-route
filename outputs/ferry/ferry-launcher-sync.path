@@ -1,5 +1,5 @@
 [Unit]
-Description=Watch for Antigravity installs and desktop proxy changes
+Description=Watch for managed AI desktop client installs and desktop proxy changes
 [Path]
 PathChanged=%h/.local/share/applications
 PathChanged=/usr/local/share/applications

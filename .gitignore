@@ -19,6 +19,13 @@
 /outputs/*
 !/outputs/ferry/
 /outputs/ferry/*
+!/outputs/ferry/network/
+/outputs/ferry/network/*
+!/outputs/ferry/network/*.c
+!/outputs/ferry/network/*.o
+!/outputs/ferry/network/*.py
+!/outputs/ferry/network/*.sh
+!/outputs/ferry/network/*.service
 !/outputs/ferry/*.py
 !/outputs/ferry/*.sh
 !/outputs/ferry/*.css

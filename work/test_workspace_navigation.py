@@ -693,6 +693,22 @@ class WorkspaceNavigation(unittest.TestCase):
             bx,_ = view.copy.translate_coordinates(self.w,0,0)
             self.assertLessEqual(bx-x-view.address.get_allocated_width(), 16)
 
+    def test_takeover_is_visible_without_client_warnings(self):
+        self.w.navigate("proxy")
+        view = self.w.management
+        self.assertTrue(view.takeover.get_mapped())
+        self.assertEqual(view.takeover.get_label(), "接管 AI 连接")
+        self.assertFalse(view.takeover.is_sensitive())
+        view.set_client_issues([dict(app_id="vscode", summary="旧代理端口", wrapper_warning="覆盖")])
+        self.assertTrue(view.takeover.get_mapped())
+        view.set_client_issues([])
+        view.takeover.set_sensitive(True)
+        with patch.object(routes, "desktop_operation", return_value="已确认系统接管") as apply:
+            view.takeover.clicked()
+            drain()
+            apply.assert_called_once_with("takeover", None)
+        self.assertEqual(view.desktop_feedback.get_text(),"已确认系统接管")
+
     def test_copy_disabled_without_running_proxy(self):
         self.w.nav_buttons["proxy"].clicked()
         self.assertFalse(self.w.management.copy.get_sensitive())

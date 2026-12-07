@@ -257,6 +257,16 @@ class ResponseTrend(Gtk.Box):
 class HomeView:
     def __init__(self, open_service, navigate, icons):
         self.page, body = page("首页")
+        self.client_notice = style(Gtk.Box(spacing=10), "route-warning")
+        self.client_notice_text = text("")
+        self.client_notice.pack_start(self.client_notice_text, True, True, 0)
+        fix_btn = button("前往处理", lambda *_: navigate("proxy"))
+        fix_btn.set_valign(Gtk.Align.CENTER)
+        self.client_notice.pack_end(fix_btn, False, False, 0)
+        self.client_notice.show_all()
+        self.client_notice.set_no_show_all(True)
+        self.client_notice.set_visible(False)
+        body.pack_start(self.client_notice, False, False, 0)
         self.services = Gtk.Box(spacing=12)
         self.services.set_homogeneous(True)
         body.pack_start(self.services, False, False, 0)
@@ -347,3 +357,11 @@ class HomeView:
         if job and job.get("preset") in PRESETS:
             status += "\n正在检测 " + PRESETS[job["preset"]].title
         self.automation.set_text(status)
+
+    def set_client_issues(self, issues):
+        if not issues:
+            self.client_notice.set_visible(False)
+            return
+        labels = "、".join(item["label"] for item in issues)
+        self.client_notice_text.set_text(f"检测到运行中的桌面客户端未走当前 Ferry 代理：{labels}")
+        self.client_notice.set_visible(True)

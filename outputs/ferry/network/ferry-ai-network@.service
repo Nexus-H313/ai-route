@@ -1,0 +1,24 @@
+[Unit]
+Description=Ferry transparent AI connection handoff for UID %i
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ferry-network/handoff.py watch %i
+ExecStopPost=/usr/bin/python3 -I /usr/local/lib/ferry-network/handoff.py cleanup %i
+Restart=on-failure
+RestartSec=8
+RuntimeDirectory=ferry-network
+RuntimeDirectoryMode=0755
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_PERFMON CAP_KILL
+
+[Install]
+WantedBy=multi-user.target

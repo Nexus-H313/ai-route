@@ -847,6 +847,16 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
             self.home.sync(other_reports, source, scheduled, not paused, job)
             if subscription.stopped():
                 self.home.automation.set_text("已停止")
+            home_issues = []
+            if imported and self.power_state == "running":
+                try:
+                    import desktop_client
+                    import system_proxy
+                    if system_proxy.status() == "on":
+                        home_issues = desktop_client.audit_running_clients(subscription.proxy_port())
+                except Exception:
+                    home_issues = []
+            self.home.set_client_issues(home_issues)
         if self.stack.get_visible_child_name() == "settings":
             self.settings_page.sync(prefs, scheduled, not paused, self.rail_mode.get_text(),
                                     preset, self.settings_error)

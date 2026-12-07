@@ -702,8 +702,38 @@ def desktop_operation(action, preset=None):
         return ""
     if action == "status":
         label = "Windows" if platform_ops.IS_WINDOWS else "GNOME"
-        return {"on": f"已接管 {label} 系统代理", "off": f"尚未接管 {label} 系统代理",
-                "external": "系统代理已被其他程序修改"}[proxy.status()]
+        state = proxy.status()
+        summary = {"on": f"已接管 {label} 系统代理", "off": f"尚未接管 {label} 系统代理",
+                   "external": "系统代理已被其他程序修改"}[state]
+        if not platform_ops.IS_WINDOWS and state == "on":
+            import desktop_client
+            if desktop_client.network_takeover(subscription.proxy_port()):
+                summary += "\nAI 新连接已启用系统级接管。"
+            issues = desktop_client.audit_running_clients(subscription.proxy_port())
+            if issues:
+                summary += "\n" + "\n".join(f"提示：{item['summary']}" for item in issues)
+        return summary
+    if action == "takeover":
+        if platform_ops.IS_WINDOWS:
+            raise control.ControlError("系统级无重启接管适用于 Linux 桌面。")
+        import desktop_client
+        return desktop_client.ensure_network_takeover()
+    if action == "sync-launchers":
+        if platform_ops.IS_WINDOWS:
+            return "Windows 版本通过系统代理生效，无需同步 Linux 桌面入口。"
+        import desktop_client
+        managed = desktop_client.sync()
+        if managed:
+            names = "、".join(desktop_client.APPS_BY_ID[i].label for i in managed if i in desktop_client.APPS_BY_ID)
+            return f"已同步桌面客户端代理入口：{names}。"
+        return "已检查桌面客户端代理入口。"
+    if action == "restart-client":
+        if platform_ops.IS_WINDOWS:
+            raise control.ControlError("Windows 版本无需通过此命令重启桌面客户端。")
+        if not preset:
+            raise ValueError("缺少需要重启的客户端名称。")
+        import desktop_client
+        return desktop_client.restart_client(preset, expected_port=subscription.proxy_port())
     if action in ("on", "off"):
         power.set_running(action == "on")
         return "代理已启动。" if action == "on" else "代理已停止，已切换为直连。"
