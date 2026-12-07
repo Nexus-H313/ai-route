@@ -65,6 +65,9 @@ for unit in "$src"/ferry*.service "$src"/ferry*.path "$src"/ferry*.timer; do
     sed 's|%h/\.local/share/ferry/|/usr/lib/ferry/|g' "$unit" > "$stage/usr/lib/systemd/user/$base"
     chmod 644 "$stage/usr/lib/systemd/user/$base"
 done
+# Enable launcher-sync path unit globally for all desktop users (Debian systemd user preset).
+install -d "$stage/usr/lib/systemd/user/default.target.wants"
+ln -s ../ferry-launcher-sync.path "$stage/usr/lib/systemd/user/default.target.wants/ferry-launcher-sync.path"
 
 # Desktop entry & icons
 app_id="local.ferry.App"

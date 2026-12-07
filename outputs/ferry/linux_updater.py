@@ -258,6 +258,8 @@ def apply_deb_update(deb_path, on_progress=None):
         raise UpdateError(f".deb 安装失败：{tail}")
     for args in (
         ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", "ferry-launcher-sync.path"],
+        ["systemctl", "--user", "start", "ferry-launcher-sync.service"],
         ["systemctl", "--user", "try-restart", "ferry-proxy.service", "ferry-watch.service", "ferry-dial.service"],
     ):
         try:

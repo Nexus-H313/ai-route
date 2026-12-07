@@ -191,6 +191,15 @@ def session_environment(address):
         raise ControlError("用户会话的代理环境未能同步。") from err
 
 
+def _sync_desktop_launchers():
+    """Keep Antigravity .desktop launchers in sync even if ferry-launcher-sync.path was not yet started."""
+    try:
+        import desktop_client
+        desktop_client.sync()
+    except Exception:
+        pass
+
+
 def claim(*, refresh_environment=True):
     use_gnome = gnome_session()
     use_kde = (not use_gnome) and kde_session()
@@ -216,6 +225,7 @@ def claim(*, refresh_environment=True):
                 if desk.read(desired) != desired:
                     raise ControlError("KDE 桌面未确认系统代理变更。")
             session_environment(f"http://127.0.0.1:{subscription.proxy_port()}")
+            _sync_desktop_launchers()
             return "系统代理已由 Ferry 接管。"
         desk = Desktop()
         desired = target()
@@ -232,6 +242,7 @@ def claim(*, refresh_environment=True):
             if desk.read(desired) != desired:
                 raise ControlError("桌面未确认系统代理变更。")
         session_environment(f"http://127.0.0.1:{desired['http/port']}")
+        _sync_desktop_launchers()
     return "系统代理已由 Ferry 接管。"
 
 
@@ -246,6 +257,7 @@ def direct(*, force=False):
                 raise ControlError("KDE 桌面尚未切换为直连。")
             session_environment("")
             (subscription.directory() / BACKUP).unlink(missing_ok=True)
+            _sync_desktop_launchers()
             return "系统代理已关闭，使用原始网络。"
         if not saved and not (force and gnome_session()):
             return ""
@@ -255,6 +267,7 @@ def direct(*, force=False):
             raise ControlError("桌面尚未切换为直连。")
         session_environment("")
         (subscription.directory() / BACKUP).unlink(missing_ok=True)
+        _sync_desktop_launchers()
     return "系统代理已关闭，使用原始网络。"
 
 

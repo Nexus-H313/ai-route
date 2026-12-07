@@ -224,6 +224,7 @@ class LinuxUpdaterTests(unittest.TestCase):
             self.assertTrue(linux_updater.apply_update(info, deb_path))
         self.assertEqual(calls[0], ["/usr/bin/pkexec", "/usr/bin/apt-get", "install", "-y", str(deb_path.resolve())])
         self.assertIn(["systemctl", "--user", "daemon-reload"], calls)
+        self.assertIn(["systemctl", "--user", "enable", "--now", "ferry-launcher-sync.path"], calls)
 
         cancel_res = subprocess.CompletedProcess([], 126, "", "dismissed")
         with patch.object(linux_updater.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
@@ -239,7 +240,7 @@ class KdeProxyTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(patch.stopall)
-        patch.dict(os.environ, XDG_STATE_HOME=self.temp.name, XDG_CURRENT_DESKTOP="KDE").start()
+        patch.dict(os.environ, XDG_STATE_HOME=self.temp.name, XDG_DATA_HOME=self.temp.name, XDG_CURRENT_DESKTOP="KDE").start()
         patch.object(subscription, "enabled", return_value=True).start()
         patch.object(subscription, "wait_ready").start()
 
@@ -263,11 +264,13 @@ class KdeProxyTests(unittest.TestCase):
         fake = FakeKde()
         with patch.object(proxy, "kde_tools", return_value=("/usr/bin/kreadconfig6", "/usr/bin/kwriteconfig6")), \
                 patch.object(proxy, "KdeDesktop", return_value=fake), \
-                patch.object(proxy, "session_environment") as env:
+                patch.object(proxy, "session_environment") as env, \
+                patch.object(proxy, "_sync_desktop_launchers") as sync_launchers:
             self.assertEqual(proxy.claim(), "系统代理已由 Ferry 接管。")
             self.assertEqual(proxy.status(), "on")
             self.assertEqual(fake.store["ProxyType"], "1")
             env.assert_called_with(f"http://127.0.0.1:{subscription.proxy_port()}")
+            self.assertEqual(sync_launchers.call_count, 1)
 
             fake.store["httpProxy"] = "http://127.0.0.1:7890"
             self.assertEqual(proxy.status(), "external")
@@ -276,6 +279,7 @@ class KdeProxyTests(unittest.TestCase):
             self.assertEqual(fake.store["ProxyType"], "0")
             self.assertEqual(proxy.status(), "off")
             env.assert_called_with("")
+            self.assertEqual(sync_launchers.call_count, 2)
 
 
 @unittest.skipIf(platform_ops.IS_WINDOWS, "Linux-only uninstall and .deb packaging tests")
@@ -329,6 +333,7 @@ class LinuxPackagingAndUninstallTests(unittest.TestCase):
             contents = subprocess.check_output(["dpkg-deb", "-c", str(deb)], text=True)
             for needle in ("./usr/lib/ferry/route_tool.py", "./usr/lib/ferry/version.txt",
                            "./usr/bin/ferry", "./usr/lib/systemd/user/ferry-proxy.service",
+                           "./usr/lib/systemd/user/default.target.wants/ferry-launcher-sync.path",
                            "./usr/share/applications/local.ferry.App.desktop"):
                 self.assertIn(needle, contents)
             extracted = Path(tmp) / "ext"
