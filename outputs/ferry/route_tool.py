@@ -277,7 +277,7 @@ def _row_ok(row):
 
 
 def shortlist(history, nodes, current, preset="gemini", owners=None, same_region=(), avoid_region=()):
-    now = time.time()
+    now = max(time.time(), max((rows[-1]["ts"] for rows in history.values() if rows), default=0))
     stats = ranking.assess(history, nodes, now)
 
     def provisional(name):
@@ -376,14 +376,19 @@ def measure(inventory, state, names, rounds, phase, preset, generation, *, trans
         pair = slot_values(result)
         if pair is None:
             raise RuntimeError("探测结果缺少入口数据")
-        row = {"ts": time.time()}
+        history = state["history"].setdefault(result["node"], [])
+        ts = time.time()
+        # Windows time.time() ticks at ~15.6 ms; keep consecutive rounds strictly
+        # monotonic so ranking._rounds() never collapses distinct samples.
+        if history and ts <= history[-1].get("ts", 0):
+            ts = history[-1]["ts"] + 1e-4
+        row = {"ts": ts}
         for key, metric in zip(LEGACY_ENDPOINT_SLOTS, pair):
             row[key] = metric["seconds"] if metric["ok"] else None
             if not metric["ok"]:
                 row[key + "_error"] = str(metric["error"])[:100]
         if "transport" in result:
             row["transport"] = result["transport"]
-        history = state["history"].setdefault(result["node"], [])
         history.append(row)
         del history[:-20]
         name = result["node"]
@@ -393,7 +398,7 @@ def measure(inventory, state, names, rounds, phase, preset, generation, *, trans
             if result["country"]:
                 entry.update(country=result["country"], checked=row["ts"])
         recent.pop(name, None)
-        recent[name] = summarize(state, [name])[0]
+        recent[name] = summarize(state, [name], now=ts)[0]
         if len(recent) > 20:
             del recent[next(iter(recent))]
         done += 1
@@ -418,8 +423,14 @@ def measure(inventory, state, names, rounds, phase, preset, generation, *, trans
         raise RuntimeError("探测返回不完整，本轮不改选")
 
 
-def summarize(state, names):
-    metrics = ranking.assess(state["history"], names, time.time())
+def _state_now(state, now=None):
+    base = time.time() if now is None else now
+    newest = max((rows[-1]["ts"] for rows in state.get("history", {}).values() if rows), default=0)
+    return max(base, newest)
+
+
+def summarize(state, names, now=None):
+    metrics = ranking.assess(state["history"], names, _state_now(state, now))
     table = []
     for name in names:
         info = metrics.get(name)
@@ -468,9 +479,10 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
         state["last_full"] = time.time()
         state["full_ok"] = sum(_row_ok(state["history"][n][-1]) for n in names)
     owners = getattr(inventory, "owners", None)
-    countries = fresh_countries(state, time.time())
+    now_mid = _state_now(state)
+    countries = fresh_countries(state, now_mid)
     peers = region_peers(countries, inventory.current)
-    model_blocked = region_blocks(state, time.time()) if preset == "gemini" else set()
+    model_blocked = region_blocks(state, now_mid) if preset == "gemini" else set()
     country_blocked = unsupported_region_nodes(countries, preset)
     blocked = model_blocked | country_blocked
     avoid_region = blocked_region_nodes(countries, model_blocked) | country_blocked
@@ -488,8 +500,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     if dial_fault:
         phase = "代理连接失败，复核主备线路"
     measure(inventory, state, candidates, 2, phase, preset, generation, transport=True, full_scan=full, recent=recent, background=background_probe)
-    now = time.time()
-    table = summarize(state, names)
+    now = _state_now(state)
+    table = summarize(state, names, now)
 
     def record_external(latest):
         state.update(last_seen=latest, last_switch=now, manual_until=now + preferences()["manual_seconds"],

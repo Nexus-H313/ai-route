@@ -207,7 +207,8 @@ class RegionTests(unittest.TestCase):
                         row["country"] = codes[name]
                     on_result(row)
 
-        with patch.object(routes.probe, "measure", side_effect=fake_measure):
+        with patch.object(routes.probe, "measure", side_effect=fake_measure), \
+                patch.object(routes.time, "time", return_value=1_796_636_000.0):
             f.scan(force=True)
         report = routes.read_report("gemini")
         self.assertEqual(report["current"], "B")
