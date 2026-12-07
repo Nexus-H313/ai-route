@@ -28,6 +28,7 @@ class RegionTests(unittest.TestCase):
     def test_logged_error_is_explicit(self):
         line="E1206 23:30:04.374119 123 errorreport.go:282] agent executor error: generating and executing: transport error (InvalidArgument, HTTP 400): User location is not supported for the API use."
         self.assertEqual(model_faults.classify(line),"region-block")
+        self.assertEqual(model_faults.classify(line.replace("errorreport.go","run.go")),"region-block")
         self.assertIsNone(model_faults.classify(line.replace("errorreport.go","other.go")))
         self.assertIsNone(model_faults.classify(line.replace("User location is not supported","Invalid input")))
 
@@ -99,5 +100,84 @@ class RegionTests(unittest.TestCase):
         self.assertFalse(denied["ready"])
         self.assertEqual(routes.row_status(denied),"地区受限")
         self.assertNotEqual(report["standby"],node)
+
+    def test_region_block_keeps_same_country_on_single_dirty_ip_and_escapes_after_two(self):
+        import ranking
+        now = time.time()
+        def ok_samples(lat):
+            return [
+                {"ts": now - 120, "primary": lat, "secondary": lat, "transport": {"retrans": 0, "segs": 100}},
+                {"ts": now - 60, "primary": lat, "secondary": lat, "transport": {"retrans": 0, "segs": 100}},
+                {"ts": now - 10, "primary": lat, "secondary": lat, "transport": {"retrans": 0, "segs": 100}},
+            ]
+        # Case 1: Single dirty exit IP in a valid country (e.g. SG-06 blocked while SG-01 works).
+        # Stay in SG instead of jumping to JP unnecessarily.
+        sg_history = {
+            "SG-06": ok_samples(0.20),
+            "SG-01": ok_samples(0.35),
+            "JP-01": ok_samples(0.18),
+        }
+        sg_countries = {"SG-06": "SG", "SG-01": "SG", "JP-01": "JP"}
+        sg_blocked = {"SG-06"}
+        sg_avoid = routes.blocked_region_nodes(sg_countries, sg_blocked)
+        self.assertEqual(sg_avoid, set())
+        sg_decision = ranking.decide(
+            sg_history, ["SG-06", "SG-01", "JP-01"], "SG-06", now,
+            same_region=routes.region_peers(sg_countries, "SG-06"),
+            blocked=sg_blocked, avoid_region=sg_avoid,
+        )
+        self.assertEqual(sg_decision.target, "SG-01")
+
+        # Case 2: Multiple nodes in the same country hit region-block (e.g. HK-1 & HK-2).
+        # Escape the blocked country directly to SG-1 rather than stepping through HK-3.
+        hk_history = {
+            "HK-1": ok_samples(0.15),
+            "HK-2": ok_samples(0.16),
+            "HK-3": ok_samples(0.17),
+            "SG-1": ok_samples(0.45),
+        }
+        hk_countries = {"HK-1": "HK", "HK-2": "HK", "HK-3": "HK", "SG-1": "SG"}
+        hk_blocked = {"HK-1", "HK-2"}
+        hk_peers = routes.region_peers(hk_countries, "HK-2")
+        hk_avoid = routes.blocked_region_nodes(hk_countries, hk_blocked)
+        self.assertEqual(hk_avoid, {"HK-1", "HK-2", "HK-3"})
+
+        hk_decision = ranking.decide(
+            hk_history, ["HK-1", "HK-2", "HK-3", "SG-1"], "HK-2", now,
+            same_region=hk_peers, blocked=hk_blocked, avoid_region=hk_avoid,
+        )
+        self.assertEqual(hk_decision.target, "SG-1")
+
+        # Case 3: Fallback when only same-country nodes exist still switches away from blocked ones.
+        fallback = ranking.decide(
+            {k: hk_history[k] for k in ("HK-1", "HK-2", "HK-3")},
+            ["HK-1", "HK-2", "HK-3"], "HK-2", now,
+            same_region=hk_peers, blocked=hk_blocked, avoid_region=hk_avoid,
+        )
+        self.assertEqual(fallback.target, "HK-3")
+
+    def test_transparent_takeover_attributes_unknown_bridge_connection_safely(self):
+        f = harness.TargetTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.scan(force=True, observe=True)
+        now = time.time()
+        node = f.current
+        bridge_row = {
+            "app": "未识别", "basis": "unknown", "host": "daily-cloudcode-pa.googleapis.com",
+            "group": "Gemini", "started": now - 4, "last": now, "route": node,
+        }
+        routes.save_json("recent-connections.json", {"rows": [bridge_row]})
+        # Without active takeover, unknown basis is rejected.
+        with patch.object(routes, "_takeover_covers_antigravity", return_value=False):
+            self.assertFalse(routes.record_region_refusal(now))
+        # With active takeover covering Antigravity and multiple routes, still refuse to guess.
+        routes.save_json("recent-connections.json", {"rows": [bridge_row, dict(bridge_row, route="other")]})
+        with patch.object(routes, "_takeover_covers_antigravity", return_value=True):
+            self.assertFalse(routes.record_region_refusal(now))
+        # With active takeover covering Antigravity and a single unambiguous route, attribute cleanly.
+        routes.save_json("recent-connections.json", {"rows": [bridge_row]})
+        with patch.object(routes, "_takeover_covers_antigravity", return_value=True):
+            self.assertTrue(routes.record_region_refusal(now))
 
 if __name__=="__main__": unittest.main()

@@ -23,6 +23,26 @@ BROWSER = {"chrome", "chromium", "chromium-browser", "firefox", "firefox-bin", "
 NODE_CLI = re.compile(r"/(?:@google/gemini-cli|@openai/codex|@anthropic-ai/claude-code)/")
 
 
+ANTIGRAVITY_BINS = {"antigravity", "language_server", "language_server_linux_x64"}
+
+
+def _is_antigravity_pid(pid, proc=PROC):
+    try:
+        exe = Path(os.readlink(proc / str(pid) / "exe"))
+        if exe.name.lower() in ANTIGRAVITY_BINS:
+            return True
+        return any(part.lower() == "antigravity" or part.lower().startswith("antigravity-") for part in exe.parts)
+    except OSError:
+        return False
+
+
+def covered_apps(pids, proc=PROC):
+    apps = []
+    if any(_is_antigravity_pid(pid, proc) for pid in pids):
+        apps.append("Antigravity")
+    return apps
+
+
 def read_args(path):
     with path.open("rb") as f:
         return [s.decode(errors="replace") for s in f.read(16384).split(b"\0") if s]
@@ -326,8 +346,10 @@ def run(uid):
                 if (desired!=marks.known or not status_file.exists()
                         or time.time()-status_file.stat().st_mtime >= 5):
                     marks.update(desired)
+                    apps = covered_apps(desired.keys())
                     with tempfile.NamedTemporaryFile("w",dir=RUNTIME,delete=False) as state:
-                        json.dump({"port":target,"processes":{pid: old for pid, (_,old) in desired.items()}},state)
+                        json.dump({"port":target,"processes":{pid: old for pid, (_,old) in desired.items()},
+                                   "apps":apps},state)
                         os.fchown(state.fileno(),0,pwd.getpwuid(uid).pw_gid)
                         os.fchmod(state.fileno(),0o640)
                     os.replace(state.name,RUNTIME/f"{uid}.json")

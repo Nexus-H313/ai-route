@@ -25,6 +25,8 @@ class NetworkHandoffTests(unittest.TestCase):
             process(17,"/usr/bin/curl",["gemini.google.com"])
             process(18,"/opt/chatgpt/resources/codex-code-mode-host")
             self.assertEqual(h.clients(os.getuid(),root),{12:"ai",14:"browser",15:"ai",18:"ai"})
+            self.assertEqual(h.covered_apps([12,14,15,18],root),["Antigravity"])
+            self.assertEqual(h.covered_apps([14,15,18],root),[])
             self.assertEqual(h.clients(os.getuid()+1,root),{})
 
     def test_old_proxy_only_for_specified_local_proxy(self):

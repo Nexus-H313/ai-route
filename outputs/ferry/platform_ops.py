@@ -437,14 +437,21 @@ def win_local_apps(port, compat_port=7890):
 
     def read_table(family, row_type):
         size = wintypes.DWORD(0)
-        iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
-        if not size.value:
-            return ()
-        buf = ctypes.create_string_buffer(size.value)
-        if iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != 0:
-            return ()
-        count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
-        return (row_type * count).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
+        for _ in range(3):
+            rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+            if not size.value:
+                return ()
+            # Add modest headroom in case new sockets open between sizing and capture.
+            buf_size = wintypes.DWORD(size.value + ctypes.sizeof(row_type) * 16)
+            buf = ctypes.create_string_buffer(buf_size.value)
+            rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(buf_size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+            if rc == 0:
+                count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+                return (row_type * count).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
+            if rc != 122:  # ERROR_INSUFFICIENT_BUFFER
+                return ()
+            size = buf_size
+        return ()
 
     apps = {}
     targets = {port, compat_port}

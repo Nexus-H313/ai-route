@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """按选定的 AI 服务检测并优选线路。"""
+from collections import Counter
 import math
 import statistics
 import subprocess
@@ -181,6 +182,17 @@ def region_blocks(state, now):
             if item["until"] > now and item["signature"] == state.get("signatures", {}).get(name)}
 
 
+def _takeover_covers_antigravity():
+    if platform_ops.IS_WINDOWS or not subscription.enabled():
+        return False
+    try:
+        import desktop_client
+        coverage = desktop_client.network_takeover(subscription.proxy_port())
+    except Exception:
+        return False
+    return "Antigravity" in (coverage.get("apps") or ())
+
+
 def record_region_refusal(stamp, max_age=120):
     """Attribute the actual model denial to a recently observed client connection.
     After a switch both egresses may still own live flows; never guess a winner.
@@ -189,11 +201,18 @@ def record_region_refusal(stamp, max_age=120):
     if not 0 <= now - stamp <= max_age:
         return False
     history = read_json("recent-connections.json")
-    routes = {row.get("route") for row in history.get("rows", [])
-              if row.get("app") == "Antigravity" and row.get("basis") == "process"
-              and row.get("host") in ("daily-cloudcode-pa.googleapis.com","cloudcode-pa.googleapis.com")
-              and row.get("group") == "Gemini" and row.get("started", now) <= stamp + 1
-              and abs(row.get("last", 0) - stamp) <= 8}
+    matching = [row for row in history.get("rows", [])
+                if row.get("host") in ("daily-cloudcode-pa.googleapis.com","cloudcode-pa.googleapis.com")
+                and row.get("group") == "Gemini" and row.get("started", now) <= stamp + 1
+                and abs(row.get("last", 0) - stamp) <= 8]
+    routes = {row.get("route") for row in matching
+              if row.get("app") == "Antigravity" and row.get("basis") == "process"}
+    if not routes and matching and _takeover_covers_antigravity():
+        # Under Linux root transparent handoff (ferry-ai-network), user-space ss sees
+        # the nobody bridge process as basis="unknown" while the root helper certifies
+        # Antigravity is registered in eBPF. Still require a single unambiguous route.
+        if all(row.get("basis") == "unknown" for row in matching):
+            routes = {row.get("route") for row in matching if row.get("route")}
     if len(routes) != 1:
         return False
     node = routes.pop()
@@ -219,9 +238,20 @@ def region_peers(countries, current):
     return {n for n, code in countries.items() if code == country} if country else set()
 
 
-def standby_for(stats, diversity, current, same_region=()):
+def blocked_region_nodes(countries, blocked, *, min_nodes=2):
+    """Avoid an entire country only after multiple nodes in that country hit region-block.
+    A single dirty exit IP (e.g. SG-06 mis-geolocated while SG-01 works) should still
+    fail over within the same country first to avoid unnecessary cross-country IP jumps.
+    """
+    counts = Counter(countries[n] for n in blocked if countries.get(n))
+    denied = {code for code, total in counts.items() if total >= min_nodes}
+    return {n for n, code in countries.items() if code in denied} if denied else set()
+
+
+def standby_for(stats, diversity, current, same_region=(), avoid_region=()):
     options = [n for n, metric in stats.items() if n != current and metric.ready and n in diversity]
-    return min(options, key=lambda n: (n not in same_region, diversity[n], stats[n].transport_level != "low",
+    return min(options, key=lambda n: (n in avoid_region, n not in same_region, diversity[n],
+                                       stats[n].transport_level != "low",
                                        -stats[n].success_rate, stats[n].score, n), default=None)
 
 
@@ -230,7 +260,7 @@ def _row_ok(row):
     return pair is not None and all(isinstance(v, (float, int)) for v in pair)
 
 
-def shortlist(history, nodes, current, preset="gemini", owners=None, same_region=()):
+def shortlist(history, nodes, current, preset="gemini", owners=None, same_region=(), avoid_region=()):
     now = time.time()
     stats = ranking.assess(history, nodes, now)
 
@@ -238,16 +268,16 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
         rows = history.get(name, [])[-4:]
         good = [r for r in rows if _row_ok(r)]
         if not good:
-            return (2, False, 0, 0, name)
+            return (name in avoid_region, 2, False, 0, 0, name)
         worst = [max(slot_values(r)) for r in good]
-        return (0 if rows[-1] in good else 1, stats[name].transport_level == "high",
+        return (name in avoid_region, 0 if rows[-1] in good else 1, stats[name].transport_level == "high",
                 1 - len(good) / len(rows), statistics.median(worst), name)
 
     remaining = sorted((n for n in nodes if n != current), key=provisional)
     selected = [current] if current in nodes else []
     diversity = relay_preference(nodes, owners, current)
     if (preset != "gemini" and not diversity and not same_region) or len(remaining) <= SHORTLIST:
-        return selected + sorted(remaining[:SHORTLIST], key=lambda n: n not in same_region)
+        return selected + sorted(remaining[:SHORTLIST], key=lambda n: (n in avoid_region, n not in same_region))
 
     # Several subscription labels (and ports) can share a single relay host.
     relays = {n: str(cfg["server"]).lower().rstrip(".") for n, cfg in nodes.items()}
@@ -271,6 +301,8 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
     reviewed_sources = set()
     for slot in range(SHORTLIST):
         options = [n for n in remaining if n in promising] or remaining
+        if avoid_region:
+            options = [n for n in options if n not in avoid_region] or options
         if same_region:
             # Keep one alternative warm in case an entire region fails together.
             prefer_local = slot != SHORTLIST - 1
@@ -423,8 +455,10 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     countries = fresh_countries(state, time.time())
     peers = region_peers(countries, inventory.current)
     blocked = region_blocks(state, time.time()) if preset == "gemini" else set()
+    avoid_region = blocked_region_nodes(countries, blocked)
     pool = {n:cfg for n,cfg in inventory.nodes.items() if n not in blocked or n == inventory.current}
-    candidates = shortlist(state["history"], pool, inventory.current, preset, owners, peers)
+    prefer_peers = set() if inventory.current in avoid_region else peers
+    candidates = shortlist(state["history"], pool, inventory.current, preset, owners, prefer_peers, avoid_region)
     if dial_fault and not (peers - {inventory.current}) and isinstance(inventory, subscription.Inventory):
         report = read_json(scoped_file("report", preset))
         standby = report.get("standby")
@@ -455,6 +489,7 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
         countries = fresh_countries(state, now)
         peers = region_peers(countries, active)
         blocked = region_blocks(state, now) if preset == "gemini" else set()
+        avoid_region = blocked_region_nodes(countries, blocked)
         for row in table:
             if row["name"] in blocked:
                 row.update(ready=False, error="region-block")
@@ -462,7 +497,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
             table.sort(key=table_order)
         decision = ranking.decide(state["history"], candidates, active, now, diversity=diversity,
                                   last_switch=state["last_switch"], manual_until=state["manual_until"],
-                                  same_region=peers, failover_only=False, blocked=blocked)
+                                  same_region=() if active in avoid_region else peers, failover_only=False,
+                                  blocked=blocked, avoid_region=avoid_region)
         reason = decision.reason
         switch_error = ""
         if paused() or observe:
@@ -519,7 +555,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
             paths = {name: (str(cfg.get("server", "")).casefold().rstrip(".") == relay, True)
                      for name, cfg in inventory.nodes.items()}
         peers = region_peers(countries, primary)
-        view["standby"] = standby_for({n:m for n,m in decision.stats.items() if n not in blocked}, paths, primary, peers) if primary in inventory.nodes else None
+        view["standby"] = standby_for({n:m for n,m in decision.stats.items() if n not in blocked},
+                                      paths, primary, peers, avoid_region) if primary in inventory.nodes else None
         for row in table:
             row["signature"] = state["signatures"][row["name"]]
             row["country"] = countries.get(row["name"])
@@ -678,6 +715,7 @@ def watch_faults(stop=None):
 
     tail = None
     watched = None
+    pending_region = 0
     attempts = {}
     next_check = 0
     while stop is None or not stop.is_set():

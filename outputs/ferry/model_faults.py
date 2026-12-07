@@ -21,7 +21,7 @@ PREFIX = (
 )
 RUNNER = re.compile(PREFIX + r"run\.go:\d+\] Run: attempt \d+ failed \(")
 REGION = re.compile(
-    PREFIX + r"errorreport\.go:\d+\] (?:agent executor error: )?generating and executing: "
+    PREFIX + r"(?:errorreport|run)\.go:\d+\] (?:agent executor error: )?generating and executing: "
     r"transport error \(InvalidArgument, HTTP 400\): User location is not supported for the API use\b",
     re.IGNORECASE,
 )
