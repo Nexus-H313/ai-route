@@ -41,7 +41,7 @@ def app_name(path, fallback=""):
     if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in parts):
         return "Antigravity"
     return {"codex": "Codex", "chrome": "Chrome", "firefox": "Firefox",
-            "chatgpt": "ChatGPT", "antigravity": "Antigravity"}.get(name.lower(), name[:80])
+            "chatgpt": "ChatGPT", "antigravity": "Antigravity", "agy": "Antigravity"}.get(name.lower(), name[:80])
 
 
 def loopback_endpoint(endpoint):

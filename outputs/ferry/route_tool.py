@@ -538,6 +538,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
         if paused() or observe:
             reason = "本轮仅检测，保留当前线路。"
         elif decision.target and decision.target != inventory.current:
+            active_stats = decision.stats.get(active)
+            drop_stale = active in blocked or not (active_stats and active_stats.ready)
             try:
                 control.switch(inventory, decision.target)
             except control.ControlError as err:
@@ -547,6 +549,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
                 if active != inventory.current:
                     record_external(active)
             else:
+                if drop_stale and isinstance(inventory, subscription.Inventory):
+                    subscription.close_stale_connections(inventory.group, decision.target)
                 origin = countries.get(active, "未知")
                 dest = countries.get(decision.target, "未知")
                 reason += f" · 出口地区 {origin} → {dest}"
@@ -960,6 +964,8 @@ def select_node(target, generation, context, signature):
         if inventory.current == target:
             return
         control.switch(inventory, target)
+        if isinstance(inventory, subscription.Inventory):
+            subscription.close_stale_connections(inventory.group, target)
         now = time.time()
         hold = now + preferences()["manual_seconds"]
         change = {"ts": now, "old": inventory.current, "new": target, "by": "手动选择"}

@@ -364,7 +364,7 @@ def _classify_process(cmdline, env):
             return ("vscode", "backend")
         if originator == "codex_cursor" or "/.cursor/extensions/" in exe.lower():
             return ("cursor", "backend")
-    if base.startswith("language_server") and "antigravity" in joined:
+    if (base.startswith("language_server") or base == "agy") and "antigravity" in joined:
         return ("antigravity", "backend")
 
     if is_chromium_helper:

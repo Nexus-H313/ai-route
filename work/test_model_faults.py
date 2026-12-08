@@ -107,6 +107,32 @@ class FollowerTest(unittest.TestCase):
         self.append(msg)
         self.assertEqual(t.poll(), ["eof"])
 
+    def test_cli_log_dir_tails_existing_and_newly_created_cli_logs(self):
+        cli_dir = self.path.parent / "cli-logs"
+        cli_dir.mkdir()
+        existing = cli_dir / "cli-20261204_020000.log"
+        region_line = (
+            "E1204 02:30:01.000000 51141 errorreport.go:282] agent executor error: "
+            "generating and executing: transport error (InvalidArgument, HTTP 400): "
+            "User location is not supported for the API use.\n"
+        )
+        existing.write_text(region_line, encoding="utf-8")
+        t = model.ModelFaultTail(self.path, extra_log_dirs=(cli_dir,))
+        # Pre-existing lines in existing cli log must not replay.
+        self.assertEqual(t.poll(), [])
+        # Appending a new region-block line to existing cli log is caught.
+        self.clock.return_value += 2
+        with existing.open("a", encoding="utf-8") as f:
+            f.write(region_line.replace("02:30:01", "02:30:02"))
+        self.assertEqual(t.poll(), ["region-block"])
+        self.assertEqual(t.poll(), [])
+        # A newly created cli-*.log after startup is read from offset 0 so early errors are caught.
+        newer = cli_dir / "cli-20261204_023003.log"
+        self.clock.return_value += 2
+        newer.write_text(region_line.replace("02:30:01", "02:30:03").replace("51141", "51142"), encoding="utf-8")
+        self.assertEqual(t.poll(), ["region-block"])
+        self.assertEqual(t.poll(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

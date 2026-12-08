@@ -10,6 +10,9 @@ import time
 import platform_ops
 
 DEFAULT_LOG = platform_ops.default_antigravity_log()
+DEFAULT_CLI_LOG_DIR = platform_ops.default_antigravity_cli_log_dir()
+CLI_LOG_GLOB = "cli-*.log"
+MAX_EXTRA_FILES = 4
 MAX_READ = 256 * 1024
 MAX_LINE = 8192
 MAX_AGE = 120
@@ -109,29 +112,26 @@ class _Cursor:
     anchor: bytes  # Short preceding suffix for copy-truncate detection. In memory only.
 
 
-class ModelFaultTail:
-    def __init__(self, path=None):
-        self.path = Path(path) if path is not None else DEFAULT_LOG
-        self.started = time.time()
-        self.region_time = 0
+class _FileTail:
+    def __init__(self, path, *, seek_end=True):
+        self.path = Path(path)
         self.cursor = None
         self.discard_prefix = False
-        self.seen = deque(maxlen=256)
-        try:
-            with self.path.open("rb") as f:
-                info = os.fstat(f.fileno())
-                self._remember(f, info, info.st_size)
-                self.discard_prefix = bool(self.cursor.anchor and not self.cursor.anchor.endswith(b"\n"))
-        except OSError:
-            pass
+        if seek_end:
+            try:
+                with self.path.open("rb") as f:
+                    info = os.fstat(f.fileno())
+                    self._remember(f, info, info.st_size)
+                    self.discard_prefix = bool(self.cursor.anchor and not self.cursor.anchor.endswith(b"\n"))
+            except OSError:
+                pass
 
     def _remember(self, f, info, offset):
         start = max(0, offset - 32)
         f.seek(start)
         self.cursor = _Cursor((info.st_dev, info.st_ino), offset, f.read(offset - start))
 
-    def poll(self):
-        """Return new failures once. Discard stale input and bound work per poll."""
+    def read_lines(self):
         try:
             with self.path.open("rb") as f:
                 info = os.fstat(f.fileno())
@@ -161,25 +161,84 @@ class ModelFaultTail:
             return []
         skip_first = self.discard_prefix
         self.discard_prefix = skip_next
-        reasons = []
-        now = time.time()
+        lines = []
         for record in raw[:end].split(b"\n"):
             if skip_first:
                 skip_first = False
                 continue
             if not record or len(record) > MAX_LINE:
                 continue
-            line = record.decode("utf-8", errors="replace").rstrip("\r")
-            match, reason = _classify(line)
-            if reason is None:
+            lines.append(record.decode("utf-8", errors="replace").rstrip("\r"))
+        return lines
+
+
+class ModelFaultTail:
+    def __init__(self, path=None, *, extra_log_dirs=None):
+        self.path = Path(path) if path is not None else DEFAULT_LOG
+        self.started = time.time()
+        self.region_time = 0
+        self.seen = deque(maxlen=256)
+        self._primary = _FileTail(self.path, seek_end=True)
+        if extra_log_dirs is not None:
+            self._extra_dirs = tuple(Path(d) for d in extra_log_dirs)
+        elif path is None:
+            self._extra_dirs = (DEFAULT_CLI_LOG_DIR,)
+        else:
+            self._extra_dirs = ()
+        self._extra_tails = {}
+        self._sync_extra_tails(initial=True)
+
+    @property
+    def cursor(self):
+        return self._primary.cursor
+
+    @property
+    def discard_prefix(self):
+        return self._primary.discard_prefix
+
+    def _sync_extra_tails(self, *, initial):
+        if not self._extra_dirs:
+            return
+        candidates = []
+        cutoff = self.started - 86400
+        for folder in self._extra_dirs:
+            try:
+                entries = list(folder.glob(CLI_LOG_GLOB))
+            except OSError:
                 continue
-            ts = _recent_timestamp(match, now)
-            if ts is None or ts < self.started:
-                continue
-            key = (ts, match[3], reason)
-            if key not in self.seen:
-                self.seen.append(key)
-                if reason == "region-block":
-                    self.region_time = max(self.region_time, ts)
-                reasons.append(reason)
+            for candidate in entries:
+                try:
+                    st = candidate.stat()
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff:
+                    candidates.append((st.st_mtime, candidate))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        active = {candidate for _, candidate in candidates[:MAX_EXTRA_FILES]}
+        for stale in list(self._extra_tails):
+            if stale not in active:
+                del self._extra_tails[stale]
+        for candidate in active:
+            if candidate not in self._extra_tails:
+                self._extra_tails[candidate] = _FileTail(candidate, seek_end=initial)
+
+    def poll(self):
+        """Return new failures once. Discard stale input and bound work per poll."""
+        self._sync_extra_tails(initial=False)
+        reasons = []
+        now = time.time()
+        for follower in (self._primary, *self._extra_tails.values()):
+            for line in follower.read_lines():
+                match, reason = _classify(line)
+                if reason is None:
+                    continue
+                ts = _recent_timestamp(match, now)
+                if ts is None or ts < self.started:
+                    continue
+                key = (ts, match[3], reason)
+                if key not in self.seen:
+                    self.seen.append(key)
+                    if reason == "region-block":
+                        self.region_time = max(self.region_time, ts)
+                    reasons.append(reason)
         return reasons

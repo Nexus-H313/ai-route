@@ -24,8 +24,10 @@ class NetworkHandoffTests(unittest.TestCase):
             process(16,"/usr/lib/ferry/runtime/mihomo")
             process(17,"/usr/bin/curl",["gemini.google.com"])
             process(18,"/opt/chatgpt/resources/codex-code-mode-host")
-            self.assertEqual(h.clients(os.getuid(),root),{12:"ai",14:"browser",15:"ai",18:"ai"})
+            process(19,"/home/alice/.gemini/bin/agy",["--hub","--app_data_dir=antigravity"])
+            self.assertEqual(h.clients(os.getuid(),root),{12:"ai",14:"browser",15:"ai",18:"ai",19:"ai"})
             self.assertEqual(h.covered_apps([12,14,15,18],root),["Antigravity"])
+            self.assertEqual(h.covered_apps([14,15,18,19],root),["Antigravity"])
             self.assertEqual(h.covered_apps([14,15,18],root),[])
             self.assertEqual(h.clients(os.getuid()+1,root),{})
 

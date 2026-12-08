@@ -46,6 +46,10 @@ def default_antigravity_log():
     return Path.home() / ".config/Antigravity/logs/language_server.log"
 
 
+def default_antigravity_cli_log_dir():
+    return Path.home() / ".gemini/antigravity/log"
+
+
 def popen_kwargs():
     """Hide console windows for background child processes on Windows."""
     if IS_WINDOWS:
@@ -368,6 +372,7 @@ def win_app_name(path):
         "firefox": "Firefox",
         "chatgpt": "ChatGPT",
         "antigravity": "Antigravity",
+        "agy": "Antigravity",
     }.get(base.lower(), base[:80])
 
 

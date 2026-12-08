@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 from urllib.request import urlopen
 
 import yaml
@@ -438,6 +439,43 @@ def api_put(endpoint, body):
         raise control.ControlError("无法连接独立代理。") from None
     finally:
         client.close()
+
+
+def api_delete(endpoint):
+    state = engine_state()
+    if _uses_http_controller(state):
+        return singbox.request(state, "DELETE", endpoint)
+    client = control._UnixClient(sock_path())
+    try:
+        client.request("DELETE", endpoint)
+        res = client.getresponse()
+        if res.status not in (200, 204, 404):
+            raise control.ControlError("独立代理没有接受本次连接清理。")
+        res.read()
+    except (OSError, http.client.HTTPException):
+        raise control.ControlError("无法连接独立代理。") from None
+    finally:
+        client.close()
+
+
+def close_stale_connections(group, target):
+    """Close active connections still pinned to an older egress under this selector."""
+    try:
+        payload = api_get("/connections")
+    except control.ControlError:
+        return 0
+    closed = 0
+    for conn in (payload.get("connections") or []) if isinstance(payload, dict) else []:
+        cid = conn.get("id")
+        chains = conn.get("chains") or ()
+        if not cid or group not in chains or target in chains:
+            continue
+        try:
+            api_delete("/connections/" + quote(str(cid), safe=""))
+            closed += 1
+        except control.ControlError:
+            continue
+    return closed
 
 
 def systemctl(*args):
@@ -924,12 +962,14 @@ def current(inventory):
     return api_get("/proxies/" + inventory.group)["now"]
 
 
-def switch(inventory, target):
+def switch(inventory, target, *, close_stale=False):
     if current(inventory) != inventory.current or target not in inventory.nodes:
         raise control.ControlError("独立代理选点已变化，请重新检测。")
     api_put("/proxies/" + inventory.group, {"name":target})
     if current(inventory) != target:
         raise control.ControlError("独立代理未确认切换。")
+    if close_stale:
+        close_stale_connections(inventory.group, target)
 
 
 if __name__ == "__main__":

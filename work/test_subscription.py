@@ -947,6 +947,31 @@ class SubscriptionTest(unittest.TestCase):
         self.assertEqual(control.discover(preset="claude").current, "A")
         self.assertEqual(control.discover(preset="gemini").current, "A")
 
+    def test_forced_switch_drops_stale_stream_without_affecting_other_groups(self):
+        from http.client import HTTPConnection, IncompleteRead
+        self.add_two()
+        self.listener.stream_release = threading.Event()
+        self.addCleanup(self.listener.stream_release.set)
+        gpt_conn = HTTPConnection("127.0.0.1", sub.proxy_port(), timeout=5)
+        claude_conn = HTTPConnection("127.0.0.1", sub.proxy_port(), timeout=5)
+        self.addCleanup(gpt_conn.close)
+        self.addCleanup(claude_conn.close)
+        gpt_conn.request("GET", "http://chatgpt.com/long-stream", headers={"Host": "chatgpt.com"})
+        claude_conn.request("GET", "http://claude.ai/long-stream", headers={"Host": "claude.ai"})
+        gpt_stream = gpt_conn.getresponse()
+        claude_stream = claude_conn.getresponse()
+        self.assertEqual(gpt_stream.read(3), b"one")
+        self.assertEqual(claude_stream.read(3), b"one")
+        gpt = control.discover(preset="openai")
+        sub.switch(gpt, "【同事】A", close_stale=True)
+        self.listener.stream_release.set()
+        with self.assertRaises((IncompleteRead, OSError)):
+            data = gpt_stream.read()
+            if data == b"two":
+                self.fail("stale stream in switched group should have been closed")
+            raise IncompleteRead(data, 3 - len(data))
+        self.assertEqual(claude_stream.read(), b"two")
+
     def test_background_scan_survives_navigation_and_keeps_other_groups(self):
         self.add_two()
         route_tool.select_preset("claude")

@@ -17,13 +17,13 @@ import time
 HERE = Path(__file__).resolve().parent
 RUNTIME = Path("/run/ferry-network")
 PROC = Path("/proc")
-NATIVE = {"antigravity", "language_server", "language_server_linux_x64", "chatgpt", "codex",
+NATIVE = {"antigravity", "agy", "language_server", "language_server_linux_x64", "chatgpt", "codex",
           "codex-code-mode-host", "gemini", "claude-desktop", "claude"}
 BROWSER = {"chrome", "chromium", "chromium-browser", "firefox", "firefox-bin", "msedge"}
 NODE_CLI = re.compile(r"/(?:@google/gemini-cli|@openai/codex|@anthropic-ai/claude-code)/")
 
 
-ANTIGRAVITY_BINS = {"antigravity", "language_server", "language_server_linux_x64"}
+ANTIGRAVITY_BINS = {"antigravity", "agy", "language_server", "language_server_linux_x64"}
 
 
 def _is_antigravity_pid(pid, proc=PROC):

@@ -273,4 +273,42 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(rec["strikes"], 1)
         self.assertEqual(rec["until"], t3 + 3600)
 
+    def test_agy_attribution_on_linux_and_windows(self):
+        with patch.object(platform_ops, "IS_WINDOWS", False):
+            self.assertEqual(connection_history.app_name("/home/alice/.gemini/bin/agy"), "Antigravity")
+        with patch.object(platform_ops, "IS_WINDOWS", True):
+            self.assertEqual(connection_history.app_name(r"C:\Users\alice\.gemini\bin\agy.exe"), "Antigravity")
+            self.assertEqual(platform_ops.win_app_name(r"C:\Users\alice\.gemini\bin\agy.exe"), "Antigravity")
+
+    def test_switch_closes_only_stale_connections_in_switched_group(self):
+        import subscription as sub
+
+        inv = sub.Inventory("AI-ROUTE", "TW-02", {"TW-02": {}, "US-03": {}}, {}, "wlo1", "p", "", "gemini", (), Path("."), ())
+        conns = {
+            "connections": [
+                {"id": "c-old-mihomo", "chains": ["TW-02", "AI-ROUTE"]},
+                {"id": "c-old-desktop", "chains": ["TW-02", "AI-ROUTE", "AI-ROUTE-DESKTOP"]},
+                {"id": "c-old-singbox", "chains": ["AI-ROUTE", "JP-06"]},
+                {"id": "c-new-target", "chains": ["US-03", "AI-ROUTE"]},
+                {"id": "c-other-gpt", "chains": ["SG-07", "AI-ROUTE-GPT"]},
+                {"id": "c-direct", "chains": ["DIRECT"]},
+            ]
+        }
+        deleted = []
+        current_seq = iter(["TW-02", "US-03", "TW-02", "US-03"])
+        with patch.object(sub, "current", side_effect=lambda _: next(current_seq)), \
+                patch.object(sub, "api_put") as mock_put, \
+                patch.object(sub, "api_get", return_value=conns), \
+                patch.object(sub, "api_delete", side_effect=deleted.append):
+            # Routine switch (default close_stale=False) preserves active streams.
+            sub.switch(inv, "US-03")
+            self.assertEqual(deleted, [])
+            # Forced/manual/unhealthy switch (close_stale=True) drops only stale connections in this group.
+            sub.switch(inv, "US-03", close_stale=True)
+        self.assertEqual(mock_put.call_count, 2)
+        self.assertEqual(
+            deleted,
+            ["/connections/c-old-mihomo", "/connections/c-old-desktop", "/connections/c-old-singbox"],
+        )
+
 if __name__=="__main__": unittest.main()
