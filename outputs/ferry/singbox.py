@@ -24,7 +24,7 @@ def outbound(node, iface):
         "http": "username password", "socks5": "username password",
         "ss": "cipher password", "trojan": "password network ws-opts grpc-opts",
         "vmess": "uuid alterId cipher network ws-opts grpc-opts packet-encoding",
-        "vless": "uuid flow encryption network ws-opts grpc-opts packet-encoding",
+        "vless": "uuid flow encryption alterId cipher network ws-opts grpc-opts packet-encoding",
         "hysteria2": "password obfs obfs-password",
     }
     if kind not in options:
@@ -41,10 +41,17 @@ def outbound(node, iface):
     if iface:
         b["bind_interface"] = iface
     for src, dest in (("username","username"), ("password","password"), ("uuid","uuid"),
-                      ("flow","flow"), ("alterId","alter_id"), ("tfo","tcp_fast_open"),
+                      ("flow","flow"), ("tfo","tcp_fast_open"),
                       ("packet-encoding","packet_encoding")):
         if src in node:
             b[dest] = node[src]
+    if kind == "vmess" and "alterId" in node:
+        b["alter_id"] = node["alterId"]
+    if kind == "vless":
+        if node.get("alterId") not in (None, 0, "0"):
+            raise Unsupported("VLESS 不支持非零 alterId")
+        if node.get("cipher") not in (None, "", "auto", "none"):
+            raise Unsupported("未适配该 VLESS 加密方式")
     if kind == "socks5":
         b["version"] = "5"
     if tls:

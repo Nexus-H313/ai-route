@@ -258,6 +258,38 @@ class WindowsPlatformTest(unittest.TestCase):
         self.assertEqual(sums["ferry-windows-x86_64-setup.exe"], digest)
         self.assertEqual(sums["ferry-windows-x86_64.zip"], "b" * 64)
 
+    def test_singbox_accepts_vless_with_harmless_vmess_placeholder_fields(self):
+        import singbox
+        node = {
+            "name": "VLESS-Reality",
+            "type": "vless",
+            "server": "198.51.100.20",
+            "port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "flow": "xtls-rprx-vision",
+            "encryption": "none",
+            "alterId": 0,
+            "cipher": "auto",
+            "tls": True,
+            "servername": "example.com",
+            "client-fingerprint": "chrome",
+            "reality-opts": {"public-key": "pubkey", "short-id": "1234"},
+            "network": "tcp",
+            "udp": True,
+        }
+        out = singbox.outbound(node, "WLAN")
+        self.assertEqual(out["type"], "vless")
+        self.assertNotIn("alter_id", out)
+        self.assertNotIn("security", out)
+        self.assertEqual(out["tls"]["reality"]["public_key"], "pubkey")
+
+        bad_cipher = dict(node, cipher="aes-128-gcm")
+        with self.assertRaises(singbox.Unsupported):
+            singbox.outbound(bad_cipher, "WLAN")
+        bad_alter = dict(node, alterId=1)
+        with self.assertRaises(singbox.Unsupported):
+            singbox.outbound(bad_alter, "WLAN")
+
     def test_win_updater_state_preferences_and_download_verification(self):
         import hashlib
         import http.server
