@@ -118,11 +118,17 @@ def _quota_summary(usage):
     if total and (used is not None or remaining is not None):
         fraction = min(1.0, max(0.0, (used if used is not None else total - remaining) / total))
     expire = usage.get("expire")
+    reset_day = usage.get("reset_day")
     if expire == 0:
         expiry = "长期有效"
     else:
         day = date.fromtimestamp(expire).isoformat() if expire is not None else usage.get("expires_on")
-        expiry = "到期日 " + str(day) if day else "有效期未提供"
+        if day:
+            expiry = "到期日 " + str(day)
+        elif isinstance(reset_day, int) and 1 <= reset_day <= 31:
+            expiry = f"每月 {reset_day} 日重置流量"
+        else:
+            expiry = "有效期未提供"
     return " · ".join(parts), expiry, fraction
 
 

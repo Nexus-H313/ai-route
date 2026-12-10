@@ -34,6 +34,7 @@ class LinuxUpdaterTests(unittest.TestCase):
         root = Path(self.temp.name)
         patch.dict(os.environ, XDG_STATE_HOME=str(root)).start()
         patch.object(storage, "STATE", root / "ferry").start()
+        patch.object(storage, "state_dir", return_value=root / "ferry").start()
         patch.object(subscription, "enabled", return_value=False).start()
 
     def _make_tarball(self, path, files, symlinks=()):
@@ -209,6 +210,16 @@ class LinuxUpdaterTests(unittest.TestCase):
         self.assertTrue(refreshed[0]["manual"])
         self.assertEqual(refreshed[0]["fallback_info"], stale_info)
         self.assertTrue(refreshed[0]["allow_skip_on_manual"])
+
+    def test_quota_summary_displays_monthly_reset_day_for_jms(self):
+        import management_view
+        usage = {"total": 1000000000000, "upload": 0, "download": 104857600, "reset_day": 10}
+        summary, expiry, frac = management_view.quota_summary(usage)
+        self.assertIn("已用 100 MiB", summary)
+        self.assertIn("总额 931.3 GiB", summary)
+        self.assertEqual(expiry, "每月 10 日重置流量")
+        self.assertIsNotNone(frac)
+        self.assertGreater(frac, 0.0)
 
     def test_deb_mode_check_download_and_pkexec_apply_and_cancel(self):
         deb_bytes = b"!<arch>\nfake-deb-payload"

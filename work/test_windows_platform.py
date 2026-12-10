@@ -290,6 +290,43 @@ class WindowsPlatformTest(unittest.TestCase):
         with self.assertRaises(singbox.Unsupported):
             singbox.outbound(bad_alter, "WLAN")
 
+    def test_jms_subscription_quota_parsing_and_download_enrichment(self):
+        import io
+        import subscription_parser as sp
+
+        jms_url = "https://jmssub.net/members/getsub.php?service=1522029&id=00000000-1111-2222-3333-444444444444&format=clash"
+        urls = sp.jms_counter_urls(jms_url)
+        self.assertTrue(urls[0].startswith("https://justmysocks.net/members/getbwcounter.php?"))
+        self.assertIn("service=1522029", urls[0])
+        self.assertIn("id=00000000-1111-2222-3333-444444444444", urls[0])
+        self.assertEqual(sp.jms_counter_urls("https://evil.example/members/getsub.php?service=1&id=abc"), [])
+        self.assertEqual(sp.jms_counter_urls("https://example.com/sub?token=abc"), [])
+
+        parsed = sp.parse_jms_usage(b'{"monthly_bw_limit_b":1000000000000,"bw_counter_b":66760957,"bw_reset_day_of_month":10}')
+        self.assertEqual(parsed, {"total": 1000000000000, "upload": 0, "download": 66760957, "reset_day": 10})
+        self.assertEqual(sp.parse_jms_usage(b"not-json"), {})
+
+        yaml_body = b"proxies:\n  - {name: jms-1, type: ss, server: 1.2.3.4, port: 443, cipher: aes-256-gcm, password: x}\n"
+        bw_body = b'{"monthly_bw_limit_b":500000000000,"bw_counter_b":104857600,"bw_reset_day_of_month":10}'
+
+        class _Resp(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_open(req, timeout=15):
+            if "getbwcounter.php" in req.full_url:
+                return _Resp(bw_body)
+            return _Resp(yaml_body)
+
+        usage = {}
+        nodes, skipped = sp.download(jms_url, usage=usage, open_fn=fake_open)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(usage, {"total": 500000000000, "upload": 0, "download": 104857600, "reset_day": 10})
+
     def test_win_updater_state_preferences_and_download_verification(self):
         import hashlib
         import http.server

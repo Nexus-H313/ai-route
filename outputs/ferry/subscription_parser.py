@@ -2,11 +2,12 @@
 from datetime import date
 import http.client
 import ipaddress
+import json
 import os
 import re
 import stat
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, getproxies, proxy_bypass_environment, urlopen
 
 import yaml
@@ -76,6 +77,88 @@ def _make_request(url):
     return Request(url, headers={"User-Agent": "clash.meta/ferry", "Accept-Encoding": "identity"})
 
 
+JMS_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?(?:jmssub\d*|justmysocks\d*)\.net$", re.I)
+JMS_COUNTER_HOSTS = ("justmysocks.net", "justmysocks5.net", "justmysocks3.net", "justmysocks2.net")
+
+
+def jms_counter_urls(url, *, hosts=None):
+    """Build Just My Socks getbwcounter.php URLs from a getsub.php subscription URL."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not parsed.path.rstrip("/").lower().endswith("/members/getsub.php"):
+        return []
+    if hosts is None and not JMS_HOST_RE.match(host):
+        return []
+    qs = parse_qs(parsed.query)
+    service = (qs.get("service") or [""])[0].strip()
+    ident = (qs.get("id") or [""])[0].strip()
+    if not service.isdigit() or not ident or any(c.isspace() for c in ident):
+        return []
+    query = urlencode({"service": service, "id": ident})
+    if hosts is not None:
+        return [f"{parsed.scheme}://{h}/members/getbwcounter.php?{query}" for h in hosts]
+    candidates = []
+    if "justmysocks" in host:
+        candidates.append(host)
+    for fallback in JMS_COUNTER_HOSTS:
+        if fallback not in candidates:
+            candidates.append(fallback)
+    return [f"https://{h}/members/getbwcounter.php?{query}" for h in candidates]
+
+
+def parse_jms_usage(raw):
+    """Parse Just My Socks getbwcounter.php JSON into Ferry's standard usage dict."""
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    info = {}
+    limit_b = data.get("monthly_bw_limit_b")
+    used_b = data.get("bw_counter_b")
+    reset_day = data.get("bw_reset_day_of_month")
+    if isinstance(limit_b, int) and not isinstance(limit_b, bool) and limit_b > 0:
+        info["total"] = limit_b
+    if isinstance(used_b, int) and not isinstance(used_b, bool) and used_b >= 0:
+        info["upload"] = 0
+        info["download"] = used_b
+    if isinstance(reset_day, int) and not isinstance(reset_day, bool) and 1 <= reset_day <= 31:
+        info["reset_day"] = reset_day
+    return info
+
+
+def fetch_jms_usage(url, *, open_fn=urlopen, local_proxy=None, hosts=None):
+    """Best-effort fetch of Just My Socks monthly bandwidth counter."""
+    candidates = jms_counter_urls(url, hosts=hosts)
+    if not candidates:
+        return {}
+    primary_open = build_opener().open if open_fn is urlopen else open_fn
+    for counter_url in candidates:
+        parsed = urlsplit(counter_url)
+        raw = None
+        try:
+            with primary_open(_make_request(counter_url), timeout=8) as resp:
+                raw = resp.read(65536)
+        except HTTPError as err:
+            err.close()
+            continue
+        except (OSError, ValueError, http.client.HTTPException):
+            opener = _fallback_opener(parsed, local_proxy=local_proxy)
+            if opener is None:
+                continue
+            try:
+                with opener.open(_make_request(counter_url), timeout=8) as resp:
+                    raw = resp.read(65536)
+            except (HTTPError, OSError, ValueError, http.client.HTTPException):
+                continue
+        if raw:
+            info = parse_jms_usage(raw)
+            if info:
+                return info
+    return {}
+
+
 def download(url, *, usage=None, open_fn=urlopen, local_proxy=None):
     parsed = urlsplit(url)
     if (len(url) > 8192 or parsed.scheme not in ("http", "https")
@@ -98,7 +181,10 @@ def download(url, *, usage=None, open_fn=urlopen, local_proxy=None):
             _handle_http_error(err)
         except (OSError, ValueError, http.client.HTTPException):
             raise control.ControlError("订阅下载失败，请检查链接、网络或订阅有效期。") from None
-    return parse(raw, usage=usage, userinfo=userinfo)
+    result = parse(raw, usage=usage, userinfo=userinfo)
+    if usage is not None and not usage.get("total"):
+        usage.update(fetch_jms_usage(url, open_fn=open_fn, local_proxy=local_proxy))
+    return result
 
 
 def normalize_websocket(node):
