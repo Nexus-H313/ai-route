@@ -301,6 +301,7 @@ jobs:
           tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
           sha256sum ferry-linux-x86_64.deb ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}" >/dev/null 2>&1 || true
           tag_notes=$(git tag -l --format='%(contents)' "$tag" 2>/dev/null | sed '/^$/d' || true)
           if printf '%s\n' "$tag_notes" | grep -q '^- '; then
             notes=$(git tag -l --format='%(contents)' "$tag")
