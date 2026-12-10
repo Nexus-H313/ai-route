@@ -317,7 +317,7 @@ jobs:
           fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" ferry-linux-x86_64.deb ferry-linux-x86_64.tar.gz ferry-windows-x86_64-setup.exe ferry-windows-x86_64.zip SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$tag" --notes "$notes" --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --title "Ferry ${tag}" --notes "$notes" --draft=false --latest --repo "$GITHUB_REPOSITORY"
           else
             extra=""
             case "$tag" in
