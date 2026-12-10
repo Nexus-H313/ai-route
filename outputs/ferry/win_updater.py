@@ -23,7 +23,8 @@ RELEASES_URL = f"https://github.com/{REPO}/releases"
 SETUP_ASSET = "ferry-windows-x86_64-setup.exe"
 CHECKSUM_ASSET = "SHA256SUMS.txt"
 FALLBACK_VERSION = "0.4.5"
-AUTO_INTERVAL_SECONDS = 12 * 3600
+AUTO_INTERVAL_SECONDS = 6 * 3600
+CACHE_FRESH_SECONDS = 120
 STATE_FILE = "update-check.json"
 
 _VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:[-.](.+))?$", re.IGNORECASE)
@@ -112,6 +113,25 @@ def set_skipped_version(version):
     state = _load_state()
     state["skipped_version"] = (version or "").strip().lstrip("vV")
     _save_state(state)
+
+
+def prompted_version():
+    return str(_load_state().get("prompted_version") or "").strip()
+
+
+def set_prompted_version(version):
+    state = _load_state()
+    state["prompted_version"] = (version or "").strip().lstrip("vV")
+    _save_state(state)
+
+
+def should_prompt_version(latest):
+    """Return True once per newly discovered version (and again when an even newer version ships)."""
+    ver = (latest or "").strip().lstrip("vV")
+    if not ver or skipped_version() == ver:
+        return False
+    prev = prompted_version()
+    return not prev or is_newer(ver, prev)
 
 
 def should_auto_check(now=None):
@@ -208,6 +228,7 @@ def check_for_update(current=None, record=True):
         "setup_size": int(setup_asset.get("size") or 0),
         "checksum_url": str(checksum_asset.get("browser_download_url") or ""),
         "installed": is_installed_edition(),
+        "checked_at": time.time(),
     }
 
 

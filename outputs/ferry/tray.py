@@ -64,7 +64,13 @@ def attach(window):
         title = f"● 发现新版本 v{info['latest']}"
         if existing is None:
             item = Gtk.MenuItem(label=title)
-            item.connect("activate", lambda *_: window.open_update_dialog(update_state["info"], allow_skip=True))
+            def open_update(*_):
+                window.present()
+                if hasattr(window, "open_available_update"):
+                    window.open_available_update()
+                else:
+                    window.open_update_dialog(update_state["info"], allow_skip=True)
+            item.connect("activate", open_update)
             item.show()
             menu.insert(item, 2)
             update_state["item"] = item

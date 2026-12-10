@@ -154,6 +154,7 @@ class LinuxUpdaterTests(unittest.TestCase):
             linux_updater.safe_extract_tarball(bad_sym, Path(self.temp.name) / "out2")
 
     def test_should_auto_check_respects_env_flag_and_interval(self):
+        self.assertEqual(linux_updater.AUTO_INTERVAL_SECONDS, 6 * 3600)
         with patch.dict(os.environ, {"FERRY_NO_AUTO_UPDATE": "1"}):
             self.assertFalse(linux_updater.should_auto_check(now=100000))
         with patch.dict(os.environ, {}, clear=False):
@@ -163,6 +164,51 @@ class LinuxUpdaterTests(unittest.TestCase):
             win_updater._record_check(now=100000)
             self.assertFalse(linux_updater.should_auto_check(now=100000 + 3600))
             self.assertTrue(linux_updater.should_auto_check(now=100000 + win_updater.AUTO_INTERVAL_SECONDS))
+
+    def test_auto_prompt_once_per_version_and_stale_refresh_on_open(self):
+        import time
+        from types import SimpleNamespace
+        import window
+
+        visible = [True]
+        opened = []
+        refreshed = []
+        fake = SimpleNamespace(
+            available_update=None,
+            pending_update_prompt=None,
+            update_checking=False,
+            _update_dialog_open=False,
+            get_visible=lambda: visible[0],
+            open_update_dialog=lambda info, allow_skip=True: opened.append((info["latest"], allow_skip)),
+            check_updates=lambda **kw: refreshed.append(kw),
+        )
+
+        info_15 = {"current": "0.4.14", "latest": "0.4.15", "has_update": True, "checked_at": time.time()}
+        window.RouteWindow._maybe_prompt_update(fake, info_15)
+        self.assertEqual(opened, [("0.4.15", True)])
+        # Same version must not pop up a second time.
+        window.RouteWindow._maybe_prompt_update(fake, info_15)
+        self.assertEqual(opened, [("0.4.15", True)])
+
+        # Newer version while window is hidden defers until window becomes visible.
+        visible[0] = False
+        info_16 = {"current": "0.4.14", "latest": "0.4.16", "has_update": True, "checked_at": time.time()}
+        window.RouteWindow._maybe_prompt_update(fake, info_16)
+        self.assertEqual(opened, [("0.4.15", True)])
+        self.assertEqual(fake.pending_update_prompt, info_16)
+        visible[0] = True
+        window.RouteWindow._maybe_prompt_pending_update(fake)
+        self.assertEqual(opened, [("0.4.15", True), ("0.4.16", True)])
+        self.assertIsNone(fake.pending_update_prompt)
+
+        # Clicking open_available_update on a stale cached badge triggers a live refresh first.
+        stale_info = dict(info_15, checked_at=time.time() - linux_updater.CACHE_FRESH_SECONDS - 10)
+        fake.available_update = stale_info
+        window.RouteWindow.open_available_update(fake)
+        self.assertEqual(len(refreshed), 1)
+        self.assertTrue(refreshed[0]["manual"])
+        self.assertEqual(refreshed[0]["fallback_info"], stale_info)
+        self.assertTrue(refreshed[0]["allow_skip_on_manual"])
 
     def test_deb_mode_check_download_and_pkexec_apply_and_cancel(self):
         deb_bytes = b"!<arch>\nfake-deb-payload"

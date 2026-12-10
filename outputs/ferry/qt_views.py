@@ -1860,7 +1860,9 @@ class SettingsPage(QWidget):
                 pass
 
     def _check_updates(self):
-        if getattr(self.owner, "available_update", None) and hasattr(self.owner, "open_update_dialog"):
+        if hasattr(self.owner, "open_available_update"):
+            self.owner.open_available_update()
+        elif getattr(self.owner, "available_update", None) and hasattr(self.owner, "open_update_dialog"):
             self.owner.open_update_dialog(allow_skip=True)
         elif hasattr(self.owner, "check_updates"):
             self.owner.check_updates(manual=True)

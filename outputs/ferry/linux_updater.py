@@ -15,6 +15,7 @@ import platform_ops
 import win_updater
 from win_updater import (
     AUTO_INTERVAL_SECONDS,
+    CACHE_FRESH_SECONDS,
     CHECKSUM_ASSET,
     LATEST_API,
     RELEASES_URL,
@@ -25,8 +26,11 @@ from win_updater import (
     is_newer,
     parse_checksums,
     parse_version,
+    prompted_version,
     set_auto_check_enabled,
+    set_prompted_version,
     set_skipped_version,
+    should_prompt_version,
     skipped_version,
 )
 
@@ -96,6 +100,7 @@ def check_for_update(current=None, record=True):
         "checksum_url": checksum_url,
         "deb_managed": deb_managed,
         "can_self_update": can_self_update,
+        "checked_at": time.time(),
     }
 
 

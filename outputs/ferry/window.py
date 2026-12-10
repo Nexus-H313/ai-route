@@ -321,23 +321,57 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
             self.add_action(action)
         application.set_accels_for_action("win.back-to-list", ["<Alt>Left","Escape"])
         self.available_update = None
+        self.pending_update_prompt = None
         self.update_checking = False
+        self._update_dialog_open = False
         self.refresh()
         timer = GLib.timeout_add_seconds(2, self.refresh_visible)
         update_timer = GLib.timeout_add_seconds(6, self._auto_check_update_once)
+        update_poll_timer = GLib.timeout_add_seconds(1800, self._auto_check_update_poll)
+        self.connect("map-event", lambda *_: self._schedule_pending_update_prompt())
         def cleanup_timers(*_):
-            GLib.source_remove(timer)
-            if update_timer:
-                try:
-                    GLib.source_remove(update_timer)
-                except ValueError:
-                    pass
+            for src_id in (timer, update_timer, update_poll_timer):
+                if src_id:
+                    try:
+                        GLib.source_remove(src_id)
+                    except ValueError:
+                        pass
         self.connect("destroy", cleanup_timers)
 
     def _auto_check_update_once(self):
         if linux_updater.should_auto_check():
             self.check_updates(manual=False)
         return False
+
+    def _auto_check_update_poll(self):
+        if linux_updater.should_auto_check():
+            self.check_updates(manual=False)
+        return True
+
+    def _schedule_pending_update_prompt(self):
+        if self.pending_update_prompt and not self._update_dialog_open:
+            GLib.idle_add(self._maybe_prompt_pending_update)
+        return False
+
+    def _maybe_prompt_pending_update(self):
+        info = self.pending_update_prompt
+        if not info or self._update_dialog_open or not self.get_visible():
+            return False
+        self.pending_update_prompt = None
+        if linux_updater.should_prompt_version(info.get("latest")):
+            linux_updater.set_prompted_version(info["latest"])
+            self.open_update_dialog(info, allow_skip=True)
+        return False
+
+    def _maybe_prompt_update(self, info):
+        if not info or not linux_updater.should_prompt_version(info.get("latest")):
+            return
+        if self.get_visible() and not self._update_dialog_open:
+            self.pending_update_prompt = None
+            linux_updater.set_prompted_version(info["latest"])
+            self.open_update_dialog(info, allow_skip=True)
+        else:
+            self.pending_update_prompt = info
 
     def _sync_update_badge(self):
         info = self.available_update
@@ -352,12 +386,19 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
             setter(info)
 
     def open_available_update(self):
-        if self.available_update:
-            self.open_update_dialog(self.available_update, allow_skip=True)
+        info = self.available_update
+        if info:
+            age = time.time() - float(info.get("checked_at") or 0)
+            if age >= linux_updater.CACHE_FRESH_SECONDS and not self.update_checking:
+                self.check_updates(manual=True, fallback_info=info, allow_skip_on_manual=True)
+                return
+            self.pending_update_prompt = None
+            linux_updater.set_prompted_version(info["latest"])
+            self.open_update_dialog(info, allow_skip=True)
         else:
             self.check_updates(manual=True)
 
-    def check_updates(self, manual=False):
+    def check_updates(self, manual=False, fallback_info=None, allow_skip_on_manual=False):
         if self.update_checking:
             return
         self.update_checking = True
@@ -374,6 +415,10 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
         def finish(ok, payload):
             self.update_checking = False
             if not ok:
+                if fallback_info:
+                    self.settings_page.set_update_state("", busy=False, available=fallback_info)
+                    self.open_update_dialog(fallback_info, allow_skip=True)
+                    return False
                 if manual:
                     msg = str(payload) if isinstance(payload, linux_updater.UpdateError) else "检查更新失败，请稍后重试。"
                     self.settings_page.set_update_state(msg, busy=False, available=self.available_update)
@@ -381,25 +426,33 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
             info = payload
             if not info.get("has_update"):
                 self.available_update = None
+                self.pending_update_prompt = None
                 self._sync_update_badge()
                 if manual:
                     self.settings_page.set_update_state("已是最新", busy=False, available=None)
                 return False
             if not manual and linux_updater.skipped_version() == info["latest"]:
+                self.pending_update_prompt = None
                 return False
             self.available_update = info
             self._sync_update_badge()
             if manual:
-                self.open_update_dialog(info, allow_skip=False)
+                self.pending_update_prompt = None
+                linux_updater.set_prompted_version(info["latest"])
+                self.open_update_dialog(info, allow_skip=allow_skip_on_manual)
+            else:
+                self._maybe_prompt_update(info)
             return False
 
         threading.Thread(target=worker, daemon=True).start()
 
     def open_update_dialog(self, info, allow_skip=True):
-        if not info:
+        if not info or self._update_dialog_open:
             return
+        self._update_dialog_open = True
         dialog = Gtk.Dialog(title=f"发现新版本 v{info['latest']}", transient_for=self, modal=True,
                             destroy_with_parent=True, use_header_bar=True)
+        dialog.connect("destroy", lambda *_: setattr(self, "_update_dialog_open", False))
         styled(dialog, "route-shell")
         dialog.set_default_size(520, 380)
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, border_width=18)

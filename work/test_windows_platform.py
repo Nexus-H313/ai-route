@@ -305,6 +305,7 @@ class WindowsPlatformTest(unittest.TestCase):
             self.assertEqual(platform_ops.win_app_name(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), "Chrome")
             self.assertEqual(platform_ops.win_app_name(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"), "Edge")
 
+            self.assertEqual(win_updater.AUTO_INTERVAL_SECONDS, 6 * 3600)
             self.assertTrue(win_updater.auto_check_enabled())
             self.assertTrue(win_updater.should_auto_check(now=1_700_000_000))
             win_updater._record_check(now=1_700_000_000)
@@ -312,8 +313,17 @@ class WindowsPlatformTest(unittest.TestCase):
             self.assertTrue(win_updater.should_auto_check(now=1_700_000_000 + win_updater.AUTO_INTERVAL_SECONDS))
             win_updater.set_auto_check_enabled(False)
             self.assertFalse(win_updater.should_auto_check(now=1_800_000_000))
-            win_updater.set_skipped_version("v0.4.2")
-            self.assertEqual(win_updater.skipped_version(), "0.4.2")
+            # Prompt tracking: prompt once per version, re-prompt on newer version, respect skip.
+            self.assertTrue(win_updater.should_prompt_version("0.4.15"))
+            win_updater.set_prompted_version("v0.4.15")
+            self.assertEqual(win_updater.prompted_version(), "0.4.15")
+            self.assertFalse(win_updater.should_prompt_version("0.4.15"))
+            self.assertFalse(win_updater.should_prompt_version("0.4.14"))
+            self.assertTrue(win_updater.should_prompt_version("0.4.16"))
+            win_updater.set_skipped_version("v0.4.16")
+            self.assertEqual(win_updater.skipped_version(), "0.4.16")
+            self.assertFalse(win_updater.should_prompt_version("0.4.16"))
+            self.assertTrue(win_updater.should_prompt_version("0.4.17"))
 
         payload = b"MZ-fake-ferry-installer-payload" * 1024
         good_sha = hashlib.sha256(payload).hexdigest()

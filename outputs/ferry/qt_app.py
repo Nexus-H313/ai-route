@@ -1,5 +1,6 @@
 """PySide6 (Qt6) desktop window and system tray for Ferry, faithful to Linux GTK design."""
 import sys
+import time
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction
@@ -67,6 +68,8 @@ class FerryMainWindow(QMainWindow):
         self.retest_busy = False
         self.update_busy = False
         self.available_update = None
+        self.pending_update_prompt = None
+        self._update_dialog_open = False
         self.pending_target = None
         self.submitting_scans = set()
 
@@ -271,12 +274,13 @@ class FerryMainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
         self.refresh_all()
+        if self.pending_update_prompt and not self._update_dialog_open:
+            QTimer.singleShot(150, self._maybe_prompt_pending_update)
 
     def _tray_open_update(self):
         self.present_window()
         self.navigate("settings")
-        if self.available_update:
-            self.open_update_dialog(allow_skip=True)
+        self.open_available_update()
 
     def _refresh_icons(self):
         pal = qt_theme.palette(self.theme_mode)
@@ -534,14 +538,59 @@ class FerryMainWindow(QMainWindow):
             if self.tray is not None and hasattr(self, "tray_update_act"):
                 self.tray_update_act.setVisible(False)
 
+    def _maybe_prompt_pending_update(self):
+        info = self.pending_update_prompt
+        if not info or self._update_dialog_open or not self.isVisible() or self.isMinimized():
+            return
+        self.pending_update_prompt = None
+        if win_updater.should_prompt_version(info.get("latest")):
+            win_updater.set_prompted_version(info["latest"])
+            self.open_update_dialog(info, allow_skip=True)
+
+    def _maybe_prompt_update(self, info):
+        if not info or not win_updater.should_prompt_version(info.get("latest")):
+            return
+        if self.isVisible() and not self.isMinimized() and not self._update_dialog_open:
+            self.pending_update_prompt = None
+            win_updater.set_prompted_version(info["latest"])
+            self.open_update_dialog(info, allow_skip=True)
+        else:
+            self.pending_update_prompt = info
+            if self.tray is not None and self.tray.supportsMessages():
+                self.tray.showMessage(
+                    "Ferry 发现新版本",
+                    f"v{info['latest']} 已发布，打开窗口或点击托盘菜单即可升级。",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    6000,
+                )
+
+    def open_available_update(self):
+        info = self.available_update
+        if info:
+            age = time.time() - float(info.get("checked_at") or 0)
+            if platform_ops.IS_WINDOWS and age >= win_updater.CACHE_FRESH_SECONDS and not self.update_busy:
+                self.check_updates(manual=True, fallback_info=info, allow_skip_on_manual=True)
+                return
+            self.pending_update_prompt = None
+            if info.get("latest"):
+                win_updater.set_prompted_version(info["latest"])
+            self.open_update_dialog(info, allow_skip=True)
+        else:
+            self.check_updates(manual=True)
+
     def open_update_dialog(self, info=None, allow_skip=True):
         target = info or self.available_update
-        if not target:
+        if not target or self._update_dialog_open:
             return
-        dlg = UpdateDialog(self, target, allow_skip=allow_skip)
-        dlg.exec()
+        self._update_dialog_open = True
+        try:
+            dlg = UpdateDialog(self, target, allow_skip=allow_skip)
+            dlg.exec()
+        finally:
+            self._update_dialog_open = False
         if win_updater.skipped_version() == target.get("latest"):
             self.available_update = None
+            self.pending_update_prompt = None
             self.settings_page.set_update_state("", busy=False, has_update=False)
             self._sync_update_badge()
 
@@ -549,7 +598,7 @@ class FerryMainWindow(QMainWindow):
         if platform_ops.IS_WINDOWS and win_updater.should_auto_check():
             self.check_updates(manual=False)
 
-    def check_updates(self, manual=True):
+    def check_updates(self, manual=True, fallback_info=None, allow_skip_on_manual=False):
         if not platform_ops.IS_WINDOWS or self.update_busy:
             return
         self.update_busy = True
@@ -562,6 +611,10 @@ class FerryMainWindow(QMainWindow):
         def done(ok, value):
             self.update_busy = False
             if not ok:
+                if fallback_info:
+                    self.settings_page.set_update_state(f"发现新版本 v{fallback_info['latest']}", busy=False, has_update=True)
+                    self.open_update_dialog(fallback_info, allow_skip=True)
+                    return
                 if manual:
                     self.settings_page.set_update_state("检查失败", busy=False, has_update=False)
                     QMessageBox.warning(self, "检查更新失败", str(value) or "暂时无法连接 GitHub，请稍后重试。")
@@ -569,16 +622,22 @@ class FerryMainWindow(QMainWindow):
             info = value
             if not info.get("has_update"):
                 self.available_update = None
+                self.pending_update_prompt = None
                 self._sync_update_badge()
                 if manual:
                     self.settings_page.set_update_state(f"已是最新（v{info['current']}）", busy=False, has_update=False)
                 return
             if not manual and win_updater.skipped_version() == info["latest"]:
+                self.pending_update_prompt = None
                 return
             self.available_update = info
             self._sync_update_badge()
             if manual:
-                self.open_update_dialog(info, allow_skip=False)
+                self.pending_update_prompt = None
+                win_updater.set_prompted_version(info["latest"])
+                self.open_update_dialog(info, allow_skip=allow_skip_on_manual)
+            else:
+                self._maybe_prompt_update(info)
 
         self.bridge.run(run, done)
 
