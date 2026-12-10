@@ -57,6 +57,26 @@ def settings_lock(wait=True):
         yield
 
 
+CANCEL_FILE = "scan-cancel"
+
+
+def cancel_token():
+    """Read the current cross-process scan cancellation token."""
+    try:
+        return (state_dir() / CANCEL_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def request_scan_cancel():
+    """Ask any active background/full scan to abort and release scan.lock promptly."""
+    token = uuid.uuid4().hex
+    root = state_dir()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    platform_ops.atomic_write_text(root / CANCEL_FILE, token, encoding="utf-8", mode=0o600)
+    return token
+
+
 @contextlib.contextmanager
 def scan_lock(wait=False):
     root = state_dir()

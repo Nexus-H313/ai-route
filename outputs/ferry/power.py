@@ -82,6 +82,7 @@ def stop_services():
             return False
 
     # Stop the producers before taking the scan lock held by a full check.
+    storage.request_scan_cancel()
     if platform_ops.IS_WINDOWS:
         attempt(subscription.write_private, "power.json", {"enabled": False})
         attempt(subscription.systemctl, "disable", "--now")
@@ -117,6 +118,7 @@ def set_running(running):
 
         rollback = False
         try:
+            storage.request_scan_cancel()
             with storage.scan_lock(wait=True), subscription.source_lock():
                 unit = managed_unit()
                 if not unit:

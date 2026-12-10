@@ -80,7 +80,7 @@ def _address(host, resolver):
     return str(addr)
 
 
-def _prepare(nodes, resolver, workers):
+def _prepare(nodes, resolver, workers, *, cancelled=None):
     """Keep the original server hostname and pin its real address in Mihomo hosts.
 
     This preserves implicit TLS SNI, WebSocket Host and protocol-specific peer
@@ -98,15 +98,28 @@ def _prepare(nodes, resolver, workers):
             valid[name] = dict(source)
     hosts = {n["server"] for n in valid.values()}
     addresses = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = {pool.submit(_address, h, resolver): h for h in hosts}
-        for future in concurrent.futures.as_completed(futures):
-            host = futures[future]
-            try:
-                addresses[host] = future.result()
-            except (OSError, ValueError, RuntimeError, StopIteration, KeyError, TypeError,
-                    http.client.HTTPException, subprocess.SubprocessError):
-                pass
+        pending = set(futures)
+        while pending:
+            if cancelled and cancelled():
+                for fut in pending:
+                    fut.cancel()
+                raise ScanCancelled()
+            done, pending = concurrent.futures.wait(
+                pending, timeout=0.15 if cancelled else None,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for future in done:
+                host = futures[future]
+                try:
+                    addresses[host] = future.result()
+                except (OSError, ValueError, RuntimeError, StopIteration, KeyError, TypeError,
+                        http.client.HTTPException, subprocess.SubprocessError):
+                    pass
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     for name, n in list(valid.items()):
         if n["server"] not in addresses:
             failed[name] = "relay-dns"
@@ -115,6 +128,10 @@ def _prepare(nodes, resolver, workers):
 
 
 class _CoreRejected(Exception):
+    pass
+
+
+class ScanCancelled(Exception):
     pass
 
 
@@ -146,7 +163,7 @@ def _mihomo_probes(nodes, addresses, ports, token, interface):
 
 
 @contextlib.contextmanager
-def _listeners(nodes, addresses, interface, binary):
+def _listeners(nodes, addresses, interface, binary, *, cancelled=None):
     # The private temporary directory holds only core cache files. The actual
     # proxy definitions and per-scan listener password are kept in an anonymous fd.
     with contextlib.ExitStack() as stack:
@@ -204,6 +221,8 @@ def _listeners(nodes, addresses, interface, binary):
         pending = set(ports.values())
         deadline = time.monotonic() + 5
         while pending:
+            if cancelled and cancelled():
+                raise ScanCancelled()
             if proc.poll() is not None:
                 raise _CoreRejected()
             if time.monotonic() >= deadline:
@@ -292,7 +311,9 @@ def _result(error, seconds=0.0, status=0):
     return {"ok": not error, "seconds": round(seconds, 4), "status": status, "error": error}
 
 
-def _request(curl, port, token, endpoint, timeout):
+def _request(curl, port, token, endpoint, timeout, *, cancel_event=None, proc_lock=None, active_procs=None):
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScanCancelled()
     args = [curl, "-q", "--silent", "--show-error"]
     if not platform_ops.IS_WINDOWS:
         # Windows' built-in Schannel curl.exe is compiled without HTTP/2 support.
@@ -307,33 +328,73 @@ def _request(curl, port, token, endpoint, timeout):
     if endpoint.post:
         args += ["-H", "Content-Type: application/json", "--data", "{}"]
     started = time.monotonic()
-    try:
-        credentials = f'proxy-user = "probe:{token}"\n'.encode() if token else b""
-        run = subprocess.run([*args, endpoint.url], input=credentials,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 2,
-                             **platform_ops.popen_kwargs())
-    except subprocess.TimeoutExpired:
-        return _result("timeout", time.monotonic() - started)
-    body, _, info = run.stdout.rpartition(b"\n")
+    credentials = f'proxy-user = "probe:{token}"\n'.encode() if token else b""
+    if cancel_event is None or proc_lock is None or active_procs is None:
+        try:
+            run = subprocess.run([*args, endpoint.url], input=credentials,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout + 2,
+                                 **platform_ops.popen_kwargs())
+            stdout, returncode = run.stdout, run.returncode
+        except subprocess.TimeoutExpired:
+            return _result("timeout", time.monotonic() - started)
+    else:
+        proc = subprocess.Popen([*args, endpoint.url], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                **platform_ops.popen_kwargs())
+        with proc_lock:
+            active_procs.add(proc)
+            aborted = cancel_event.is_set()
+        if aborted:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            try:
+                stdout, _ = proc.communicate(input=credentials, timeout=timeout + 2)
+                returncode = proc.returncode
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                if cancel_event.is_set():
+                    raise ScanCancelled()
+                return _result("timeout", time.monotonic() - started)
+            except OSError:
+                if cancel_event.is_set():
+                    raise ScanCancelled()
+                return _result("connect", time.monotonic() - started)
+        finally:
+            with proc_lock:
+                active_procs.discard(proc)
+        if cancel_event.is_set():
+            raise ScanCancelled()
+    body, _, info = stdout.rpartition(b"\n")
     try:
         code_text, elapsed, ctype = info.split(b"\t", 2)
         code = int(code_text)
         seconds = float(elapsed)
     except ValueError:
         return _result("invalid-curl-output", time.monotonic() - started)
-    if run.returncode:
+    if returncode:
         err = {28: "timeout", 35: "tls", 56: "receive", 60: "certificate",
-               7: "connect", 52: "empty-reply"}.get(run.returncode, f"curl-{run.returncode}")
+               7: "connect", 52: "empty-reply"}.get(returncode, f"curl-{returncode}")
     else:
         err = validate(endpoint, code, ctype.decode("ascii", errors="replace"), body)
     return _result(err, seconds, code)
 
 
-def _batches(nodes, addresses, interface, binary, run, reject):
+def _batches(nodes, addresses, interface, binary, run, reject, *, cancelled=None):
     if not nodes:
         return
+    if cancelled and cancelled():
+        raise ScanCancelled()
     try:
-        with _listeners(nodes, addresses, interface, binary) as (ports, token, pid):
+        listener_ctx = (
+            _listeners(nodes, addresses, interface, binary, cancelled=cancelled)
+            if cancelled is not None
+            else _listeners(nodes, addresses, interface, binary)
+        )
+        with listener_ctx as (ports, token, pid):
             run({n: (port, token, pid) for n, port in ports.items()})
     except (_CoreRejected, singbox.Unsupported) as err:
         if len(nodes) == 1:
@@ -343,7 +404,7 @@ def _batches(nodes, addresses, interface, binary, run, reject):
             items = list(nodes.items())
             split = len(items) // 2
             for subset in (items[:split], items[split:]):
-                _batches(dict(subset), addresses, interface, binary, run, reject)
+                _batches(dict(subset), addresses, interface, binary, run, reject, cancelled=cancelled)
 
 
 def inspect_routes(nodes, *, resolve, interface, check, record, workers=2, engine="mihomo"):
@@ -377,7 +438,7 @@ def inspect_routes(nodes, *, resolve, interface, check, record, workers=2, engin
 
 def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, rounds=1,
             interface=None, on_result=None, transport=False, preset=DEFAULT_PRESET, engine="mihomo",
-            locate=(), priority=None):
+            locate=(), priority=None, cancelled=None):
     """Return one record per node and round, invoking on_result in the calling thread.
 
     nodes is a name→Mihomo proxy mapping or a list of proxy definitions. resolve
@@ -409,7 +470,9 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
             raise ValueError("必须提供 resolve 或 socket_path")
         def resolve(h):
             return _resolve_api(socket_path, h)
-    valid, invalid, addresses = _prepare(nodes, resolve, workers)
+    if cancelled and cancelled():
+        raise ScanCancelled()
+    valid, invalid, addresses = _prepare(nodes, resolve, workers, cancelled=cancelled)
     out = []
     def emit(row):
         row["preset"] = preset
@@ -431,7 +494,23 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
     ss = shutil.which("ss") if (transport and not platform_ops.IS_WINDOWS) else None
 
     def sample_rounds(listeners):
+        cancel_event = threading.Event()
+        proc_lock = threading.Lock()
+        active_procs = set()
+
+        def abort_active():
+            cancel_event.set()
+            with proc_lock:
+                procs = list(active_procs)
+            for p in procs:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
         def sample(name, i):
+            if cancel_event.is_set():
+                raise ScanCancelled()
             port, token, pid = listeners[name]
             node = valid[name]
             monitor = (_transport_sample(ss, pid, addresses[node["server"]], node.get("port"))
@@ -440,10 +519,17 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
             with monitor as totals:
                 # These two storage slots are shared by the independent per-preset histories.
                 for slot, endpoint in zip(("gemini", "antigravity"), endpoints):
-                    row[slot] = _request(curl, port, token, endpoint, timeout)
+                    row[slot] = _request(
+                        curl, port, token, endpoint, timeout,
+                        cancel_event=cancel_event if cancelled else None,
+                        proc_lock=proc_lock if cancelled else None,
+                        active_procs=active_procs if cancelled else None,
+                    )
             if transport:
                 row["transport"] = totals or None
             if i == 1 and name in locate:
+                if cancel_event.is_set():
+                    raise ScanCancelled()
                 from coffee_check import exit_country
                 row["country"] = exit_country(port, token)
             return row
@@ -451,14 +537,30 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
             for i in range(1, rounds + 1):
+                if cancelled and cancelled():
+                    abort_active()
+                    raise ScanCancelled()
                 order = list(listeners)
                 random.shuffle(order)
                 if priority:
                     # Keep the random order within each priority tier.
                     order.sort(key=lambda name: priority.get(name, 2))
-                futures = [pool.submit(sample, n, i) for n in order]
-                for task in concurrent.futures.as_completed(futures):
-                    emit(task.result())
+                pending = {pool.submit(sample, n, i) for n in order}
+                while pending:
+                    if cancelled and cancelled():
+                        abort_active()
+                        for task in pending:
+                            task.cancel()
+                        raise ScanCancelled()
+                    done, pending = concurrent.futures.wait(
+                        pending, timeout=0.15 if cancelled else None,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for task in done:
+                        emit(task.result())
+        except BaseException:
+            abort_active()
+            raise
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
 
@@ -466,13 +568,17 @@ def measure(nodes, *, socket_path=None, resolve=None, workers=4, timeout=8, roun
         with contextlib.ExitStack() as stack:
             listeners = {}
             for n, config in valid.items():
+                if cancelled and cancelled():
+                    raise ScanCancelled()
                 try:
-                    ports, token, pid = stack.enter_context(_listeners({n: config}, addresses, iface, core))
+                    ports, token, pid = stack.enter_context(
+                        _listeners({n: config}, addresses, iface, core, cancelled=cancelled)
+                    )
                     listeners[n] = (ports[n], token, pid)
                 except (_CoreRejected, singbox.Unsupported) as err:
                     reason = "unsupported-node-config" if isinstance(err, singbox.Unsupported) else "invalid-node-config"
                     emit_failure(n, reason)
             sample_rounds(listeners)
     else:
-        _batches(valid,addresses,iface,core,sample_rounds,emit_failure)
+        _batches(valid, addresses, iface, core, sample_rounds, emit_failure, cancelled=cancelled)
     return out

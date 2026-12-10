@@ -972,6 +972,55 @@ class SubscriptionTest(unittest.TestCase):
             raise IncompleteRead(data, 3 - len(data))
         self.assertEqual(claude_stream.read(), b"two")
 
+    def test_remove_subscription_preempts_live_probe_promptly(self):
+        import probe
+        import storage
+        self.add_two()
+        hang = socket.socket()
+        hang.bind(("127.0.0.1", 0))
+        hang.listen(4)
+        self.addCleanup(hang.close)
+        nodes = {
+            f"slow-{i}": {"name": f"slow-{i}", "type": "http", "server": "127.0.0.1", "port": hang.getsockname()[1]}
+            for i in range(4)
+        }
+        baseline = storage.cancel_token()
+        started = threading.Event()
+        outcome = []
+
+        def run_probe():
+            with storage.scan_lock(wait=True):
+                started.set()
+                try:
+                    probe.measure(
+                        nodes,
+                        resolve=lambda h: "198.51.100.1",
+                        workers=2,
+                        timeout=8,
+                        rounds=1,
+                        interface="lo",
+                        cancelled=lambda: storage.cancel_token() != baseline,
+                    )
+                except probe.ScanCancelled:
+                    outcome.append("cancelled")
+                except BaseException as exc:
+                    outcome.append(exc)
+
+        # Override _address loopback guard for local hang socket.
+        with patch.object(probe, "_address", return_value="127.0.0.1"):
+            worker = threading.Thread(target=run_probe, daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(timeout=3))
+            time.sleep(0.3)
+            t0 = time.monotonic()
+            route_tool.change_source("remove", label="同事")
+            elapsed = time.monotonic() - t0
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(outcome, ["cancelled"])
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(len(sub.load()["sources"]), 1)
+
     def test_background_scan_survives_navigation_and_keeps_other_groups(self):
         self.add_two()
         route_tool.select_preset("claude")

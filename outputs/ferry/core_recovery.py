@@ -230,6 +230,7 @@ def core_operation(action, preset, target=None):
     """Compare identical nodes/endpoints, then allow an explicit, freshly verified handover."""
     run_engine = _hook("test_engine", test_engine)
     wake_worker = _hook("start_worker", None)
+    storage.request_scan_cancel()
     with storage.scan_lock(wait=True):
         subscription.require_running()
         doc = subscription.load()

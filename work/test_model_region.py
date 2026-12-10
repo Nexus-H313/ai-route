@@ -311,4 +311,88 @@ class RegionTests(unittest.TestCase):
             ["/connections/c-old-mihomo", "/connections/c-old-desktop", "/connections/c-old-singbox"],
         )
 
+    def test_user_action_cancels_in_flight_scan_and_releases_lock_promptly(self):
+        import socket
+        import threading
+        import probe
+        import storage
+
+        f = harness.TargetTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.scan(force=True, observe=True)
+        # Verify cancel tokens strictly change across requests.
+        t1 = storage.request_scan_cancel()
+        self.assertEqual(storage.cancel_token(), t1)
+        t2 = storage.request_scan_cancel()
+        self.assertNotEqual(t1, t2)
+
+        # Verify an active scan holding scan_lock aborts promptly when select_node triggers cancellation.
+        entered = threading.Event()
+        scan_error = []
+
+        def slow_measure(nodes, *, cancelled=None, **kwargs):
+            entered.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if cancelled and cancelled():
+                    raise probe.ScanCancelled()
+                time.sleep(0.02)
+            raise AssertionError("scan was not cancelled promptly")
+
+        def run_background():
+            try:
+                f.scan(force=True)
+            except BaseException as exc:
+                scan_error.append(exc)
+
+        with patch.object(routes.probe, "measure", side_effect=slow_measure):
+            worker = threading.Thread(target=run_background, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(timeout=3))
+            inv = f.inventory()
+            report = routes.read_report("gemini")
+            target = next(r for r in report["table"] if r["name"] != inv.current)
+            started = time.monotonic()
+            with patch.object(routes.subscription, "require_running"):
+                routes.select_node(target["name"], routes.selection(), report["context"], target["signature"])
+            elapsed = time.monotonic() - started
+            worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(scan_error, [])
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(f.current, target["name"])
+        self.assertEqual(routes.read_json("error.json"), {})
+
+        # Verify probe._request kills an in-flight curl against a hanging local port promptly.
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        port = srv.getsockname()[1]
+        cancel_ev = threading.Event()
+        proc_lock = threading.Lock()
+        active_procs = set()
+        ep = targets.PRESETS["gemini"].endpoints[0]
+        curl = platform_ops.curl_bin()
+
+        def trigger_abort():
+            time.sleep(0.2)
+            cancel_ev.set()
+            with proc_lock:
+                for p in list(active_procs):
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+
+        killer = threading.Thread(target=trigger_abort, daemon=True)
+        killer.start()
+        t0 = time.monotonic()
+        with self.assertRaises(probe.ScanCancelled):
+            probe._request(curl, port, "tok", ep, 10,
+                           cancel_event=cancel_ev, proc_lock=proc_lock, active_procs=active_procs)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        killer.join(timeout=2)
+
 if __name__=="__main__": unittest.main()

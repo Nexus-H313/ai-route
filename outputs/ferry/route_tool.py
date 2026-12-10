@@ -346,9 +346,11 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
     return selected
 
 
-def measure(inventory, state, names, rounds, phase, preset, generation, *, transport=False, full_scan=False, recent=None, background=False):
+def measure(inventory, state, names, rounds, phase, preset, generation, *, transport=False, full_scan=False, recent=None, background=False, cancelled=None):
     if not names:
         return
+    if cancelled and cancelled():
+        raise probe.ScanCancelled()
     total = len(names) * rounds
     done = 0
     started = time.time()
@@ -367,6 +369,8 @@ def measure(inventory, state, names, rounds, phase, preset, generation, *, trans
 
     def record(result):
         nonlocal done
+        if cancelled and cancelled():
+            raise probe.ScanCancelled()
         if background and (state_dir() / "request-full").exists():
             raise ManualScanQueued()
         if generation is not None and selection() != generation:
@@ -418,7 +422,7 @@ def measure(inventory, state, names, rounds, phase, preset, generation, *, trans
                   socket_path=inventory.socket_path, interface=inventory.uplink,
                   workers=WORKERS, timeout=TIMEOUT, rounds=rounds, on_result=record,
                   transport=transport, preset=preset, engine=getattr(inventory, "engine", "mihomo"),
-                  locate=locate, priority=priority)
+                  locate=locate, priority=priority, cancelled=cancelled)
     if done != total:
         raise RuntimeError("探测返回不完整，本轮不改选")
 
@@ -455,13 +459,18 @@ def summarize(state, names, now=None):
     return table
 
 
-def scan_target(preset, generation, force, observe, fault=False, quick=False, background=False, dial_fault=False):
+def scan_target(preset, generation, force, observe, fault=False, quick=False, background=False, dial_fault=False, cancelled=None):
+    if cancelled is None:
+        cancel_baseline = storage.cancel_token()
+        cancelled = lambda: storage.cancel_token() != cancel_baseline
     save_json("progress.json", {"phase": "读取代理线路", "done": 0, "total": 0,
                                 "started": time.time(), "preset": preset, "full_scan": bool(force)})
     now = time.time()
     refresh_warning = ""
     if not (fault or quick) and subscription.enabled():
         refresh_warning = subscription.refresh_if_due()
+    if cancelled():
+        raise probe.ScanCancelled()
     inventory = control.discover(preset=preset)
     if not inventory.nodes:
         raise RuntimeError("策略组没有可独立检测的线路")
@@ -475,9 +484,11 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     recent = {}
     background_probe = background or quick or fault
     if full:
-        measure(inventory, state, names, 1, "全量检测", preset, generation, full_scan=True, recent=recent, background=background_probe)
+        measure(inventory, state, names, 1, "全量检测", preset, generation, full_scan=True, recent=recent, background=background_probe, cancelled=cancelled)
         state["last_full"] = time.time()
         state["full_ok"] = sum(_row_ok(state["history"][n][-1]) for n in names)
+    if cancelled():
+        raise probe.ScanCancelled()
     owners = getattr(inventory, "owners", None)
     now_mid = _state_now(state)
     countries = fresh_countries(state, now_mid)
@@ -499,7 +510,7 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     phase = "Antigravity 连接异常，复测当前与候选线路" if fault else "复核当前与候选线路"
     if dial_fault:
         phase = "代理连接失败，复核主备线路"
-    measure(inventory, state, candidates, 2, phase, preset, generation, transport=True, full_scan=full, recent=recent, background=background_probe)
+    measure(inventory, state, candidates, 2, phase, preset, generation, transport=True, full_scan=full, recent=recent, background=background_probe, cancelled=cancelled)
     now = _state_now(state)
     table = summarize(state, names, now)
 
@@ -509,6 +520,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
 
     # Serialize the final node change with selecting a different target or pausing.
     with settings_lock():
+        if cancelled():
+            raise probe.ScanCancelled()
         if ((generation is not None and selection() != generation) or ((fault or quick or background) and not scheduled_enabled())
                 or (fault and not preferences()["fault_checks"])):
             raise TargetChanged()
@@ -734,6 +747,8 @@ def run_scan(force=False, observe=False, preset=None, wait=False, scheduled=Fals
                 scan_target(target, generation, False, observe, background=True)
             else:
                 scan_target(target, generation, manual, observe)
+        except probe.ScanCancelled:
+            print("检测到用户操作，上一轮检测已中止。", flush=True)
         except ManualScanQueued:
             print("后台检测已让位给手动全检。", flush=True)
         except TargetChanged:
@@ -871,6 +886,7 @@ def desktop_operation(action, preset=None):
     if action in ("on", "off"):
         power.set_running(action == "on")
         return "代理已启动。" if action == "on" else "代理已停止，已切换为直连。"
+    storage.request_scan_cancel()
     with scan_lock(wait=True):
         if action == "follow":
             subscription.set_general_follow(preset)
@@ -890,6 +906,7 @@ def change_source(action, url=None, label=None):
             if prepared[0]["nodes"] == snapshot["nodes"]:
                 _, warning = subscription.commit_refresh(snapshot, prepared)
                 return warning or "订阅已更新，线路无变化。"
+    storage.request_scan_cancel()
     with scan_lock(wait=True), subscription.source_lock():
         previous = subscription.load()
         warning = ""
@@ -951,7 +968,8 @@ def change_source(action, url=None, label=None):
 
 
 def select_node(target, generation, context, signature):
-    # The UI runs this outside the GTK thread; finish any active scan first.
+    # The UI runs this outside the GTK thread; interrupt any active scan promptly.
+    storage.request_scan_cancel()
     with scan_lock(wait=True), settings_lock():
         subscription.require_running()
         if selection() != generation:
