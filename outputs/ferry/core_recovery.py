@@ -101,7 +101,7 @@ def recovery_peers(doc, preset, current, now):
 
 def automatic_recovery(preset, candidates, controller_down=False, routine=False):
     """Called only by a background scan that owns the scan lock."""
-    if not auto_core_enabled():
+    if not auto_core_enabled() or not storage.service_check_enabled(preset):
         return False
     live_ok = _hook("live_service_ok", live_service_ok)
     run_engine = _hook("test_engine", test_engine)

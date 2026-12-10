@@ -94,3 +94,28 @@ class ShortlistTests(unittest.TestCase):
         history = {n: measurements(None) for n in hosts}
         self.assertEqual(self.select(hosts, history, current="0"), ["0", "1", "2", "3", "4"])
         self.assertEqual(self.select({"1": "x"}, history, current="outside"), ["1"])
+
+    def test_high_retrans_cross_provider_node_backs_off_during_cooldown_and_recovers(self):
+        names = ("current", "a1", "a2", "a3", "a4", "a5", "c75s4")
+        nodes = {n: {"server": f"srv-{n}"} for n in names}
+        owners = {n: ("jms" if n == "c75s4" else "primary") for n in names}
+        same_region = {"current", "a1", "a2", "a3", "c75s4"}
+        history = {n: measurements(0.3, tcp=0) for n in names}
+        # Confirmed consecutive high retransmission (25% > 15%) just reviewed 5s ago.
+        history["c75s4"] = measurements(0.3, tcp=1000, age=0)
+        with patch.object(route_tool.time, "time", return_value=NOW):
+            selected = route_tool.shortlist(history, nodes, "current", "gemini", owners, same_region)
+        self.assertNotIn("c75s4", selected)
+
+        # Even when all candidates fall back from promising, cooling high-retrans is still skipped.
+        sparse_history = {n: measurements(None) for n in names}
+        sparse_history["c75s4"] = measurements(0.3, tcp=1000, age=0)
+        with patch.object(route_tool.time, "time", return_value=NOW):
+            selected_sparse = route_tool.shortlist(sparse_history, nodes, "current", "gemini", owners, same_region)
+        self.assertNotIn("c75s4", selected_sparse)
+
+        # After the 20-minute cooldown elapses, c75s4 becomes eligible again for re-evaluation.
+        history["c75s4"] = measurements(0.3, tcp=1000, age=route_tool.HIGH_RETRANS_COOLDOWN + 60)
+        with patch.object(route_tool.time, "time", return_value=NOW):
+            recovered = route_tool.shortlist(history, nodes, "current", "gemini", owners, same_region)
+        self.assertIn("c75s4", recovered)

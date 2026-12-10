@@ -170,6 +170,108 @@ class FaultScanTests(unittest.TestCase):
         self.assertEqual(checkpoints, [0, 1, 1, 2, 2])
         self.assertIn("Antigravity", routes.read_report("gemini")["reason"])
 
+    def test_per_service_check_toggle_skips_background_and_fault_but_allows_manual(self):
+        routes.set_preference("review_seconds", 60)
+        routes.set_preference("check_gemini", True)
+        routes.set_preference("check_claude", False)
+        routes.set_preference("check_openai", False)
+        clock = [2000]
+        runs = []
+
+        class Done(Exception):
+            pass
+
+        def review(**kwargs):
+            key = kwargs["pool_target"]
+            runs.append(key)
+            routes.save_json(routes.scoped_file("report", key), {"checked": clock[0], "last_full": 2000})
+            return True
+
+        def step(interval):
+            clock[0] += interval
+            if clock[0] > 2066:
+                raise Done
+
+        for key in ("imported-report.json", "imported-report-claude.json", "imported-report-openai.json"):
+            routes.save_json(key, {"checked": 2000, "last_full": 2000})
+        with (patch.object(routes.subscription, "enabled", return_value=True),
+              patch.object(routes, "run_scan", side_effect=review),
+              patch.object(routes.time, "time", side_effect=lambda: clock[0]),
+              patch.object(routes.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(routes.time, "sleep", step)):
+            with self.assertRaises(Done):
+                routes.watch_faults()
+        self.assertEqual(runs, ["gemini"])
+
+        # Dial fault and automatic core recovery skip disabled claude.
+        with patch.object(routes.subscription, "enabled", return_value=True):
+            self.assertFalse(routes.run_scan(scheduled=True, pool_target="claude", dial_fault=True))
+            with patch.object(routes.core_recovery, "auto_core_enabled", return_value=True), \
+                    patch.object(routes.core_recovery, "live_service_ok") as live_ok:
+                self.assertFalse(routes.core_recovery.automatic_recovery("claude", ["A"], routine=True))
+                live_ok.assert_not_called()
+
+        # Manual full scan for disabled claude still runs normally.
+        routes.select_preset("claude")
+        self.fixture.scan(force=True, observe=True)
+        self.assertTrue(any(call[0] == "claude" for call in self.fixture.calls))
+
+    def test_idle_service_throttles_and_wakes_on_real_connection(self):
+        routes.set_preference("review_seconds", 60)
+        prefs = routes.preferences()
+        now = 5000
+        # Gemini has active user traffic; Claude has none; OpenAI only has Ferry's curl liveness probe.
+        conn_history = {
+            "checked": now,
+            "online": True,
+            "rows": [
+                {"id": "1", "start": "s1", "started": now - 10, "last": now - 5, "active": True,
+                 "app": "Antigravity", "group": "Gemini", "host": "daily-cloudcode-pa.googleapis.com"},
+                {"id": "2", "start": "s2", "started": now - 10, "last": now - 5, "active": False,
+                 "app": "curl", "group": "GPT/Codex", "host": "chatgpt.com"},
+            ],
+        }
+        routes.save_json("recent-connections.json", conn_history)
+        self.assertEqual(routes.effective_review_seconds("gemini", prefs, now), 60)
+        self.assertEqual(routes.effective_review_seconds("claude", prefs, now), routes.IDLE_REVIEW_SECONDS)
+        self.assertEqual(routes.effective_review_seconds("openai", prefs, now), routes.IDLE_REVIEW_SECONDS)
+
+        # In watch_faults, only active gemini runs at +60s; once Claude gets a real connection it wakes immediately.
+        clock = [now]
+        runs = []
+
+        class Done(Exception):
+            pass
+
+        def review(**kwargs):
+            key = kwargs["pool_target"]
+            runs.append((key, clock[0]))
+            routes.save_json(routes.scoped_file("report", key), {"checked": clock[0], "last_full": now})
+            return True
+
+        def step(interval):
+            clock[0] += interval
+            if clock[0] == now + 66:
+                conn_history["checked"] = clock[0]
+                conn_history["rows"].append({
+                    "id": "3", "start": "s3", "started": clock[0], "last": clock[0], "active": True,
+                    "app": "Chrome", "group": "Claude", "host": "claude.ai",
+                })
+                routes.save_json("recent-connections.json", conn_history)
+            if clock[0] > now + 70:
+                raise Done
+
+        for key in ("imported-report.json", "imported-report-claude.json", "imported-report-openai.json"):
+            routes.save_json(key, {"checked": now, "last_full": now})
+        with (patch.object(routes.subscription, "enabled", return_value=True),
+              patch.object(routes, "run_scan", side_effect=review),
+              patch.object(routes.time, "time", side_effect=lambda: clock[0]),
+              patch.object(routes.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(routes.time, "sleep", step)):
+            with self.assertRaises(Done):
+                routes.watch_faults()
+        self.assertEqual(runs, [("gemini", now + 60), ("claude", now + 66)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

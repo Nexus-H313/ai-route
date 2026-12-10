@@ -311,6 +311,153 @@ def _result(error, seconds=0.0, status=0):
     return {"ok": not error, "seconds": round(seconds, 4), "status": status, "error": error}
 
 
+_HTTP_STATUS_RE = re.compile(rb"^HTTP/\d(?:\.\d)?\s+(\d{3})(?:[ \t]+([^\r\n]*))?", re.I)
+
+
+def _parse_http_stream(buf):
+    """Parse final HTTP status, Content-Type, and body offset from curl -i output."""
+    pos = 0
+    while True:
+        sep_idx = buf.find(b"\r\n\r\n", pos)
+        sep_len = 4
+        lf_idx = buf.find(b"\n\n", pos)
+        if lf_idx != -1 and (sep_idx == -1 or lf_idx < sep_idx):
+            sep_idx = lf_idx
+            sep_len = 2
+        if sep_idx == -1:
+            return None
+        header_block = buf[pos:sep_idx]
+        next_pos = sep_idx + sep_len
+        lines = header_block.splitlines()
+        if not lines:
+            return None
+        match = _HTTP_STATUS_RE.match(lines[0].strip())
+        if not match:
+            return None
+        code = int(match.group(1))
+        reason = (match.group(2) or b"").strip().lower()
+        if (100 <= code < 200) or (code == 200 and b"connection established" in reason):
+            pos = next_pos
+            continue
+        if buf[next_pos:next_pos + 5].upper() == b"HTTP/" and _HTTP_STATUS_RE.match(buf[next_pos:next_pos + 32]):
+            pos = next_pos
+            continue
+        ctype = ""
+        for raw_line in lines[1:]:
+            if b":" not in raw_line:
+                continue
+            name, _, val = raw_line.partition(b":")
+            if name.strip().lower() == b"content-type":
+                ctype = val.strip().decode("ascii", errors="replace")
+        return code, ctype, next_pos
+
+
+def _curl_error(returncode):
+    return {28: "timeout", 35: "tls", 56: "receive", 60: "certificate",
+            7: "connect", 52: "empty-reply"}.get(returncode, f"curl-{returncode}")
+
+
+def _request_capped(args, url, credentials, endpoint, timeout, started, *, cancel_event=None, proc_lock=None, active_procs=None):
+    proc = subprocess.Popen([*args, url], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            **platform_ops.popen_kwargs())
+    if cancel_event is not None and proc_lock is not None and active_procs is not None:
+        with proc_lock:
+            active_procs.add(proc)
+            aborted = cancel_event.is_set()
+        if aborted:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    timed_out = threading.Event()
+
+    def on_timeout():
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    watchdog = threading.Timer(timeout + 2, on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+    buf = bytearray()
+    parsed = None
+    truncated = False
+    header_limit = 65536
+    try:
+        try:
+            if credentials:
+                proc.stdin.write(credentials)
+            proc.stdin.close()
+        except OSError:
+            pass
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if parsed is None:
+                parsed = _parse_http_stream(buf)
+                if parsed is None and len(buf) > header_limit:
+                    truncated = True
+                    break
+            if parsed is not None and len(buf) - parsed[2] >= endpoint.max_bytes:
+                truncated = True
+                break
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if truncated and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            returncode = proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            returncode = proc.wait()
+    except OSError:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelled()
+        return _result("connect", time.monotonic() - started)
+    finally:
+        watchdog.cancel()
+        if cancel_event is not None and proc_lock is not None and active_procs is not None:
+            with proc_lock:
+                active_procs.discard(proc)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    seconds = time.monotonic() - started
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScanCancelled()
+    if timed_out.is_set():
+        return _result("timeout", seconds)
+    if parsed is None:
+        parsed = _parse_http_stream(buf)
+    if parsed is None:
+        if returncode:
+            return _result(_curl_error(returncode), seconds)
+        return _result("invalid-curl-output", seconds)
+    code, ctype, body_offset = parsed
+    if returncode and not truncated:
+        err = _curl_error(returncode)
+    else:
+        body = bytes(buf[body_offset:body_offset + endpoint.max_bytes])
+        err = validate(endpoint, code, ctype, body)
+    return _result(err, seconds, code)
+
+
 def _request(curl, port, token, endpoint, timeout, *, cancel_event=None, proc_lock=None, active_procs=None):
     if cancel_event is not None and cancel_event.is_set():
         raise ScanCancelled()
@@ -318,17 +465,23 @@ def _request(curl, port, token, endpoint, timeout, *, cancel_event=None, proc_lo
     if not platform_ops.IS_WINDOWS:
         # Windows' built-in Schannel curl.exe is compiled without HTTP/2 support.
         args.append("--http2")
+    capped = getattr(endpoint, "max_bytes", 0) > 0
     args += ["--compressed",
              "--noproxy", "", "--proxy", f"http://127.0.0.1:{port}", "--config", "-",
              "--connect-timeout", str(min(timeout, 5)), "--max-time", str(timeout),
-             "-H", "Accept-Language: en-US,en;q=0.9",
-             "-w", "\n%{http_code}\t%{time_total}\t%{content_type}"]
+             "-H", "Accept-Language: en-US,en;q=0.9"]
+    args += ["-i"] if capped else ["-w", "\n%{http_code}\t%{time_total}\t%{content_type}"]
     for header in endpoint.headers:
         args += ["-H", header]
     if endpoint.post:
         args += ["-H", "Content-Type: application/json", "--data", "{}"]
     started = time.monotonic()
     credentials = f'proxy-user = "probe:{token}"\n'.encode() if token else b""
+    if capped:
+        return _request_capped(
+            args, endpoint.url, credentials, endpoint, timeout, started,
+            cancel_event=cancel_event, proc_lock=proc_lock, active_procs=active_procs,
+        )
     if cancel_event is None or proc_lock is None or active_procs is None:
         try:
             run = subprocess.run([*args, endpoint.url], input=credentials,
@@ -376,8 +529,7 @@ def _request(curl, port, token, endpoint, timeout, *, cancel_event=None, proc_lo
     except ValueError:
         return _result("invalid-curl-output", time.monotonic() - started)
     if returncode:
-        err = {28: "timeout", 35: "tls", 56: "receive", 60: "certificate",
-               7: "connect", 52: "empty-reply"}.get(returncode, f"curl-{returncode}")
+        err = _curl_error(returncode)
     else:
         err = validate(endpoint, code, ctype.decode("ascii", errors="replace"), body)
     return _result(err, seconds, code)

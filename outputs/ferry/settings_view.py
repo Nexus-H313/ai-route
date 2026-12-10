@@ -4,7 +4,11 @@ from gi.repository import Gtk, Pango
 
 import linux_updater
 from management_view import page, style, text
+import storage
+import subscription
 from targets import DEFAULT_PRESET, PRESETS
+
+_SERVICE_LABELS = {"gemini": "Gemini", "claude": "Claude", "openai": "GPT / Codex"}
 
 
 def group(column, title):
@@ -76,10 +80,19 @@ class SettingsView:
 
         detect = group(left, "检测设置")
         self.toggle(detect, "定时检测", "scheduled", "后台按计划检测，关闭窗口后也能运行。")
-        self.toggle(detect, "连接失败时复测", "fault_checks", "独立订阅检测三个 AI 的代理连接失败，并复核 Antigravity 客户端报错。Clash 兼容模式仅监听当前选中的 gemini。")
+        self.toggle(detect, "Gemini 后台检测", "check_gemini",
+                    "关闭后跳过 Gemini 的后台复核、定时全检、异常复测与保活检查，不影响正常代理和手动检测/切线。")
+        self.toggle(detect, "Claude 后台检测", "check_claude",
+                    "关闭后跳过 Claude 的后台复核、定时全检、断连复测与保活检查，不影响正常代理和手动检测/切线。")
+        self.toggle(detect, "GPT / Codex 后台检测", "check_openai",
+                    "关闭后跳过 GPT / Codex 的后台复核、定时全检、断连复测与保活检查，不影响正常代理和手动检测/切线。")
+        self.follow_hint = style(text("", "route-kicker"), "settings-row")
+        self.follow_hint.set_no_show_all(True)
+        detect.pack_start(self.follow_hint, False, False, 0)
+        self.toggle(detect, "连接失败时复测", "fault_checks", "独立订阅检测已开启检测的 AI 代理连接失败，并复核 Antigravity 客户端报错。Clash 兼容模式仅监听当前选中的 gemini。")
         self.choice(detect, "独立订阅复测", "review_seconds",
                                   [(60,"1 分钟"),(120,"2 分钟"),(300,"5 分钟")],
-                                  "独立订阅模式的候选复测间隔。Clash 兼容模式由 10 分钟定时器唤醒。")
+                                  "独立订阅模式的候选复测间隔；最近 30 分钟无真实连接的服务会自动降频至 20 分钟。Clash 兼容模式由 10 分钟定时器唤醒。")
         self.choice(detect, "全量检测间隔", "full_seconds",
                                 [(1800,"30 分钟"),(3600,"1 小时"),(7200,"2 小时")],
                                 "达到间隔后的下一次常规定时任务会全检；手动检测可随时开始。")
@@ -129,7 +142,7 @@ class SettingsView:
         self.auto_update_switch.get_accessible().set_name("启动时自动检查更新")
         self.auto_update_switch.connect("notify::active", self.auto_update_changed)
         setting_row(runtime, "启动时自动检查更新", self.auto_update_switch,
-                    "每 12 小时静默检查一次新版本，有更新时仅显示非打扰小红点提示。")
+                    "每 6 小时检查一次 GitHub 新版本，发现新版本时自动弹窗提醒一次。")
 
         link(runtime, "最近检测与换线", self.show_decision)
         link(runtime, "打开使用说明", owner.open_guide)
@@ -195,8 +208,18 @@ class SettingsView:
                         widget.set_active(state[key])
                 elif widget.get_active_id() != str(state[key]):
                     widget.set_active_id(str(state[key]))
+            for key in storage.SERVICE_CHECK_KEYS.values():
+                self.controls[key].set_sensitive(scheduled)
             self.controls["fault_checks"].set_sensitive(scheduled)
             self.controls["auto_core"].set_sensitive(scheduled and automatic)
+            follow_hint = ""
+            if scheduled and subscription.enabled():
+                follow = subscription.general_follow()
+                if not storage.service_check_enabled(follow, values):
+                    label = _SERVICE_LABELS.get(follow, follow)
+                    follow_hint = f"提示：当前普通网页流量正跟随 {label}，关闭后仍正常代理但不再自动换线。"
+            self.follow_hint.set_text(follow_hint)
+            self.follow_hint.set_visible(bool(follow_hint))
             # Interval preferences can be set even before an independent subscription is added.
             self.source.set_text(source)
             self.target.set_text(PRESETS[preset].title)

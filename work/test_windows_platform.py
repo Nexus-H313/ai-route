@@ -495,6 +495,16 @@ class QtGuiSmokeTest(unittest.TestCase):
                     hdr = table.horizontalHeader()
                     for col in range(table.columnCount()):
                         self.assertNotEqual(hdr.sectionResizeMode(col), QHeaderView.ResizeMode.ResizeToContents)
+                # Per-service background check switches and follow hint in SettingsPage.
+                self.assertEqual(set(win.settings_page.check_switches), {"gemini", "claude", "openai"})
+                storage.set_preference("check_gemini", False)
+                with patch.object(sub, "enabled", return_value=True), \
+                        patch.object(sub, "general_follow", return_value="gemini"):
+                    route_tool.set_scheduled(True)
+                    win.settings_page.refresh()
+                    self.assertFalse(win.settings_page.check_switches["gemini"].isChecked())
+                    self.assertIn("Gemini", win.settings_page.follow_hint.text())
+                storage.set_preference("check_gemini", True)
                 # Update badge state should update sidebar/settings without popping modal dialog.
                 win.available_update = {"current": "0.4.4", "latest": "0.4.5", "has_update": True}
                 win._sync_update_badge()
@@ -512,6 +522,119 @@ class QtGuiSmokeTest(unittest.TestCase):
                 if win.tray is not None:
                     win.tray.hide()
                 win.close()
+
+    def test_service_check_preferences_and_idle_throttling(self):
+        import core_recovery
+        prefs = storage.preferences()
+        self.assertTrue(prefs["check_gemini"])
+        self.assertTrue(prefs["check_claude"])
+        self.assertTrue(prefs["check_openai"])
+        storage.set_preference("check_claude", False)
+        self.assertFalse(storage.service_check_enabled("claude"))
+        self.assertTrue(storage.service_check_enabled("gemini"))
+        with patch.object(core_recovery, "auto_core_enabled", return_value=True), \
+                patch.object(core_recovery, "live_service_ok") as live_ok:
+            self.assertFalse(core_recovery.automatic_recovery("claude", ["NodeA"], routine=True))
+            live_ok.assert_not_called()
+        now = 10000
+        storage.save_json("recent-connections.json", {
+            "checked": now,
+            "online": True,
+            "rows": [
+                {"id": "1", "last": now - 30, "active": False, "app": "Chrome", "group": "普通 → Gemini", "host": "github.com"},
+                {"id": "2", "last": now - 10, "active": False, "app": "curl.exe", "group": "GPT/Codex", "host": "chatgpt.com"},
+            ],
+        })
+        prefs = storage.preferences()
+        self.assertEqual(route_tool.effective_review_seconds("gemini", prefs, now), prefs["review_seconds"])
+        self.assertEqual(route_tool.effective_review_seconds("openai", prefs, now), route_tool.IDLE_REVIEW_SECONDS)
+
+    def test_capped_html_probe_stream_parser_and_validation(self):
+        import targets
+        raw = (
+            b"HTTP/1.1 200 Connection established\r\n\r\n"
+            b"HTTP/2 103 Early Hints\r\nLink: </a.js>; rel=preload\r\n\r\n"
+            b"HTTP/2 200 \r\ncontent-type: text/html; charset=utf-8\r\n\r\n"
+            b"<!doctype html><head><meta property=\"og:site_name\" content=\"Gemini\"></head>"
+            b"<script>const err = 'not supported in your region'; "
+        )
+        parsed = probe._parse_http_stream(raw)
+        self.assertIsNotNone(parsed)
+        code, ctype, offset = parsed
+        self.assertEqual(code, 200)
+        self.assertEqual(ctype, "text/html; charset=utf-8")
+        gemini_ep = targets.PRESETS["gemini"].endpoints[0]
+        self.assertEqual(gemini_ep.max_bytes, 32768)
+        self.assertEqual(targets.validate(gemini_ep, code, ctype, raw[offset:]), "")
+
+        # Visible region-block text is still caught even without <title>.
+        blocked = b"<html><body><p>Gemini is currently not supported in your region.</p></body></html>"
+        self.assertEqual(targets.validate(gemini_ep, 200, "text/html", blocked), "region-block")
+
+        # ChatGPT page validates title within truncated 32 KB window and catches Cloudflare challenge.
+        gpt_ep = targets.PRESETS["openai"].endpoints[0]
+        self.assertEqual(gpt_ep.max_bytes, 32768)
+        self.assertEqual(targets.validate(gpt_ep, 200, "text/html", b"<html><head><title>ChatGPT</title></head>"), "")
+        self.assertEqual(targets.validate(gpt_ep, 403, "text/html", b"<html><head><title>Just a moment...</title></head>"), "challenge")
+
+        # Incomplete CONNECT-only buffer waits for real response headers.
+        self.assertIsNone(probe._parse_http_stream(b"HTTP/1.1 200 Connection established\r\n\r\n"))
+
+    def test_format_release_notes_strips_install_boilerplate(self):
+        import win_updater
+        legacy = (
+            "Ferry 桌面安装包（Linux x86-64 与 Windows x86-64），内置经校验的 Mihomo。\n\n"
+            "- **Windows 10/11 安装版（推荐）**：下载 `ferry-windows-x86_64-setup.exe`\n"
+            "- **Windows 10/11 便携绿色版**：下载 `ferry-windows-x86_64.zip`\n"
+            "- **Linux (Ubuntu / Debian) `.deb` 安装包（推荐）**：下载 `ferry-linux-x86_64.deb`\n"
+            "- **Linux 免 sudo 用户目录版**：解压 `ferry-linux-x86_64.tar.gz`\n\n"
+            "## What's Changed\n"
+            "- 支持 Just My Socks 额度自动拉取\n"
+            "- 新增按服务独立后台检测开关\n\n"
+            "**Full Changelog**: https://github.com/Nexus-H313/ai-route/compare/v0.4.16...v0.4.17\n"
+        )
+        self.assertEqual(
+            win_updater.format_release_notes(legacy),
+            "- 支持 Just My Socks 额度自动拉取\n- 新增按服务独立后台检测开关",
+        )
+        boilerplate_only = (
+            "Ferry 桌面安装包（Linux x86-64 与 Windows x86-64）\n"
+            "- **Windows 10/11 安装版（推荐）**：foo\n"
+            "**Full Changelog**: https://example.test/compare\n"
+        )
+        self.assertEqual(win_updater.format_release_notes(boilerplate_only), "")
+
+    def test_live_capped_html_probe_truncates_large_response(self):
+        from targets import Endpoint
+        payload = (
+            b"<!doctype html><html><head><meta property=\"og:site_name\" content=\"Gemini\"></head><body>"
+            + (b"A" * 200_000)
+            + b"</body></html>"
+        )
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        t = threading.Thread(target=server.handle_request, daemon=True)
+        t.start()
+        ep = Endpoint("Gemini", f"http://127.0.0.1:{server.server_port}/app", "gemini-page", max_bytes=32768)
+        res = probe._request(platform_ops.curl_bin(), server.server_port, "tok", ep, 5)
+        t.join(timeout=3)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["status"], 200)
 
 
 @unittest.skipUnless(platform_ops.IS_WINDOWS, "Real Windows API and binary integration tests")

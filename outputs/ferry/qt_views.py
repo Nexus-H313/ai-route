@@ -1687,14 +1687,32 @@ class SettingsPage(QWidget):
         self.scheduled_sw = self._toggle_row(
             detect_lay, "定时检测", "scheduled", "后台按计划检测，关闭窗口后也能运行。"
         )
+        self.check_switches = {
+            "gemini": self._toggle_row(
+                detect_lay, "Gemini 后台检测", "check_gemini",
+                "关闭后跳过 Gemini 的后台复核、定时全检、异常复测与保活检查，不影响正常代理和手动检测/切线。",
+            ),
+            "claude": self._toggle_row(
+                detect_lay, "Claude 后台检测", "check_claude",
+                "关闭后跳过 Claude 的后台复核、定时全检、断连复测与保活检查，不影响正常代理和手动检测/切线。",
+            ),
+            "openai": self._toggle_row(
+                detect_lay, "GPT / Codex 后台检测", "check_openai",
+                "关闭后跳过 GPT / Codex 的后台复核、定时全检、断连复测与保活检查，不影响正常代理和手动检测/切线。",
+            ),
+        }
+        self.follow_hint = make_label("", "muted")
+        self.follow_hint.setContentsMargins(5, 0, 5, 4)
+        self.follow_hint.setVisible(False)
+        detect_lay.addWidget(self.follow_hint)
         self.fault_sw = self._toggle_row(
             detect_lay, "连接失败时复测", "fault_checks",
-            "独立订阅检测三个 AI 的代理连接失败，并复核 Antigravity 客户端报错。",
+            "独立订阅检测已开启检测的 AI 代理连接失败，并复核 Antigravity 客户端报错。",
         )
         self.review_combo = self._choice_row(
             detect_lay, "独立订阅复测", "review_seconds",
             [(60, "1 分钟"), (120, "2 分钟"), (300, "5 分钟")],
-            "独立订阅模式的候选复测间隔。",
+            "独立订阅模式的候选复测间隔；最近 30 分钟无真实连接的服务会自动降频至 20 分钟。",
         )
         self.full_combo = self._choice_row(
             detect_lay, "全量检测间隔", "full_seconds",
@@ -1754,7 +1772,7 @@ class SettingsPage(QWidget):
                 run_lay,
                 "启动时自动检查更新",
                 u_sw,
-                "每 12 小时在后台检查一次 GitHub 新版本（优先走本地代理）。",
+                "每 6 小时在后台检查一次 GitHub 新版本（优先走本地代理），发现新版本时自动弹窗提醒一次。",
             )
 
             self.version_val = make_label(f"v{win_updater.current_version()}", "kicker", wrap=False)
@@ -1983,6 +2001,17 @@ class SettingsPage(QWidget):
             scheduled = storage.scheduled_enabled()
             automatic = not storage.paused()
             self.scheduled_sw.setChecked(scheduled)
+            for service, sw in self.check_switches.items():
+                sw.setChecked(storage.service_check_enabled(service, prefs))
+                sw.setEnabled(scheduled)
+            follow_hint = ""
+            if scheduled and subscription.enabled():
+                follow = subscription.general_follow()
+                if not storage.service_check_enabled(follow, prefs):
+                    labels = {"gemini": "Gemini", "claude": "Claude", "openai": "GPT / Codex"}
+                    follow_hint = f"提示：当前普通网页流量正跟随 {labels.get(follow, follow)}，关闭后仍正常代理但不再自动换线。"
+            self.follow_hint.setText(follow_hint)
+            self.follow_hint.setVisible(bool(follow_hint))
             self.fault_sw.setChecked(prefs["fault_checks"])
             self.fault_sw.setEnabled(scheduled)
             self.auto_select_sw.setChecked(automatic)

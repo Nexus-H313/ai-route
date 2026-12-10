@@ -30,6 +30,7 @@ import ranking
 import storage
 from storage import (
     PREFERENCE_CHOICES,
+    SERVICE_CHECK_KEYS,
     STATE,
     change_time,
     claude_check_status,
@@ -52,6 +53,7 @@ from storage import (
     scoped_file,
     select_preset,
     selection,
+    service_check_enabled,
     set_paused,
     set_preference,
     settings_lock,
@@ -68,6 +70,11 @@ TIMEOUT = 8
 ENDPOINTS = LEGACY_ENDPOINT_SLOTS
 REGION_BLOCK_DURATIONS = (3600, 6 * 3600, 24 * 3600)
 REGION_STRIKE_WINDOW = 48 * 3600
+HIGH_RETRANS_COOLDOWN = 20 * 60
+IDLE_WINDOW_SECONDS = 30 * 60
+IDLE_REVIEW_SECONDS = 20 * 60
+_SERVICE_GROUP_LABELS = {"gemini": "Gemini", "claude": "Claude", "openai": "GPT/Codex"}
+_PROBE_HOSTS = frozenset(host.lower() for spec in PRESETS.values() for host in spec.hosts if host)
 
 
 class TargetChanged(Exception):
@@ -276,40 +283,57 @@ def _row_ok(row):
     return pair is not None and all(isinstance(v, (float, int)) for v in pair)
 
 
+def _cooling_high_retrans(stat, reviewed_at, now):
+    if reviewed_at <= 0 or now - reviewed_at >= HIGH_RETRANS_COOLDOWN:
+        return False
+    if stat.transport_level == "high":
+        return True
+    return (stat.transport_samples >= 2 and stat.retrans_ratio is not None
+            and stat.retrans_ratio >= ranking.HIGH_RETRANS)
+
+
 def shortlist(history, nodes, current, preset="gemini", owners=None, same_region=(), avoid_region=()):
     now = max(time.time(), max((rows[-1]["ts"] for rows in history.values() if rows), default=0))
     stats = ranking.assess(history, nodes, now)
+    last_review = {
+        name: max((r["ts"] for r in history.get(name, []) if "transport" in r), default=0)
+        for name in nodes if name != current
+    }
+    cooling_retrans = {
+        name for name, reviewed_at in last_review.items()
+        if _cooling_high_retrans(stats[name], reviewed_at, now)
+    }
 
     def provisional(name):
         rows = history.get(name, [])[-4:]
         good = [r for r in rows if _row_ok(r)]
         if not good:
-            return (name in avoid_region, 2, False, 0, 0, name)
+            return (name in avoid_region, name in cooling_retrans, 2, False, 0, 0, name)
         worst = [max(slot_values(r)) for r in good]
-        return (name in avoid_region, 0 if rows[-1] in good else 1, stats[name].transport_level == "high",
+        return (name in avoid_region, name in cooling_retrans, 0 if rows[-1] in good else 1,
+                stats[name].transport_level == "high",
                 1 - len(good) / len(rows), statistics.median(worst), name)
 
     remaining = sorted((n for n in nodes if n != current), key=provisional)
     selected = [current] if current in nodes else []
     diversity = relay_preference(nodes, owners, current)
     if (preset != "gemini" and not diversity and not same_region) or len(remaining) <= SHORTLIST:
-        return selected + sorted(remaining[:SHORTLIST], key=lambda n: (n in avoid_region, n not in same_region))
+        active_pool = [n for n in remaining if n not in cooling_retrans] or remaining
+        return selected + sorted(active_pool[:SHORTLIST], key=lambda n: (n in avoid_region, n not in same_region))
 
     # Several subscription labels (and ports) can share a single relay host.
     relays = {n: str(cfg["server"]).lower().rstrip(".") for n, cfg in nodes.items()}
     seen_relays = {relays[n] for n in selected}
     promising = set()
-    last_review = {}
     for name in remaining:
         rows = history.get(name, [])
         current_stats = stats[name]
         latest_pair = slot_values(rows[-1]) if rows else None
         if (latest_pair is not None and current_stats.last_ts is not None
                 and now - current_stats.last_ts <= ranking.FRESH_SECONDS
-                and current_stats.transport_level != "high"
+                and name not in cooling_retrans
                 and all(isinstance(v, (int, float)) and 0 <= v <= ranking.MAX_TAIL_SECONDS for v in latest_pair)):
             promising.add(name)
-        last_review[name] = max((r["ts"] for r in rows if "transport" in r), default=0)
 
     reliable = [n for n in remaining if stats[n].ready and stats[n].transport_level == "low"]
     # Count candidates separately from the primary: the primary itself may be
@@ -317,6 +341,8 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
     reviewed_sources = set()
     for slot in range(SHORTLIST):
         options = [n for n in remaining if n in promising] or remaining
+        if cooling_retrans:
+            options = [n for n in options if n not in cooling_retrans] or options
         if avoid_region:
             options = [n for n in options if n not in avoid_region] or options
         if same_region:
@@ -326,7 +352,7 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
         if slot == 0 and diversity:
             # Also warm up an independent candidate that has only a full-scan
             # sample yet. Otherwise proven same-provider nodes can starve it.
-            key = lambda n: (diversity[n], not stats[n].ready, stats[n].transport_level != "low")
+            key = lambda n: (n in cooling_retrans, diversity[n], not stats[n].ready, stats[n].transport_level != "low")
             options = [min(options, key=key)]
         elif slot == 0 and reliable:
             options = [n for n in options if n in reliable] or options
@@ -522,7 +548,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     with settings_lock():
         if cancelled():
             raise probe.ScanCancelled()
-        if ((generation is not None and selection() != generation) or ((fault or quick or background) and not scheduled_enabled())
+        if ((generation is not None and selection() != generation)
+                or ((fault or quick or background) and (not scheduled_enabled() or not service_check_enabled(preset)))
                 or (fault and not preferences()["fault_checks"])):
             raise TargetChanged()
         active = control.current_choice(inventory)
@@ -727,6 +754,8 @@ def run_scan(force=False, observe=False, preset=None, wait=False, scheduled=Fals
             target = pool_target or preset or active
             if target not in PRESETS:
                 raise ValueError("检测目标无效")
+            if (scheduled or fault) and not service_check_enabled(target):
+                return not dial_fault
             if target != active and not observe and pool_target is None:
                 raise ValueError("其他目标请用 --observe 单次检测，或用 target 命令切换")
             manual = force
@@ -763,6 +792,67 @@ def run_scan(force=False, observe=False, preset=None, wait=False, scheduled=Fals
     return True
 
 
+def _row_matches_service(row, service):
+    if not isinstance(row, dict):
+        return False
+    host = str(row.get("host") or "").strip().lower().rstrip(".")
+    app = str(row.get("app") or "").strip().lower()
+    # Exclude Ferry's own 5-minute live_service_ok curl probes from counting as real user activity.
+    if app in ("curl", "curl.exe") and host in _PROBE_HOSTS:
+        return False
+    group = str(row.get("group") or "").strip()
+    label = _SERVICE_GROUP_LABELS.get(service)
+    if label and (group == label or group.endswith("→ " + label)):
+        return True
+    if host:
+        domains = subscription.SERVICE_DOMAINS.get(service, ())
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return True
+    return False
+
+
+def service_last_activity(service, history=None, now=None):
+    """Return the latest real client connection timestamp for service, or 0 if none."""
+    if history is None:
+        try:
+            history = read_json("recent-connections.json")
+        except (OSError, ValueError):
+            return 0.0
+    if not isinstance(history, dict):
+        return 0.0
+    ts = time.time() if now is None else float(now)
+    latest = 0.0
+    for row in history.get("rows") or ():
+        if not _row_matches_service(row, service):
+            continue
+        try:
+            stamp = float(row.get("last") or row.get("started") or 0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        if row.get("active"):
+            stamp = max(stamp, ts)
+        if stamp > latest:
+            latest = stamp
+    return latest
+
+
+def effective_review_seconds(service, prefs, now=None, history=None):
+    """Throttle background review cadence to 20m when a service had no real connections in 30m."""
+    base = prefs["review_seconds"]
+    if history is None:
+        try:
+            history = read_json("recent-connections.json")
+        except (OSError, ValueError):
+            return base
+    if not isinstance(history, dict) or not history.get("checked"):
+        return base
+    ts = time.time() if now is None else float(now)
+    last = service_last_activity(service, history=history, now=ts)
+    if last > 0 and ts - last < IDLE_WINDOW_SECONDS:
+        return base
+    return max(base, IDLE_REVIEW_SECONDS)
+
+
 def watch_faults(stop=None):
     from model_faults import ModelFaultTail
 
@@ -776,7 +866,13 @@ def watch_faults(stop=None):
         generation = selection() if scheduled_enabled() else None
         independent = generation is not None and subscription.enabled()
         watch_key = "independent" if independent else generation
-        if not generation or (generation[0] != "gemini" and not independent) or not prefs["fault_checks"]:
+        gemini_faults = (
+            bool(generation)
+            and (generation[0] == "gemini" or independent)
+            and prefs["fault_checks"]
+            and service_check_enabled("gemini", prefs)
+        )
+        if not gemini_faults:
             tail = watched = None
             pending_region = 0
         elif watch_key != watched:
@@ -799,9 +895,16 @@ def watch_faults(stop=None):
                     print(f"Antigravity 快速复测未完成（{type(err).__name__}）", file=sys.stderr, flush=True)
         if independent:
             now = time.time()
-            cadence = prefs["review_seconds"]
+            try:
+                conn_history = read_json("recent-connections.json")
+            except (OSError, ValueError):
+                conn_history = {}
             due = []
             for service in PRESETS:
+                if not service_check_enabled(service, prefs):
+                    attempts.pop(service, None)
+                    continue
+                cadence = effective_review_seconds(service, prefs, now, conn_history)
                 report = read_json(scoped_file("report", service))
                 last = max(report.get("checked", 0), attempts.get(service, 0))
                 if now - last >= cadence:

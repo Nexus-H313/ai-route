@@ -13,6 +13,7 @@ class Endpoint:
     check: str
     post: bool = False
     headers: tuple = ()
+    max_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -74,7 +75,7 @@ PRESETS = {
     "gemini": Preset(
         "gemini",
         "检测 Gemini 网页和 Antigravity 模型认证入口。实际对话与模型生成时间另计。",
-        (Endpoint("Gemini", "https://gemini.google.com/app", "gemini-page"),
+        (Endpoint("Gemini", "https://gemini.google.com/app", "gemini-page", max_bytes=32768),
          Endpoint("Antigravity", "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
                   "antigravity-auth", post=True))),
     "claude": Preset(
@@ -86,9 +87,15 @@ PRESETS = {
     "openai": Preset(
         "gpt",
         "检测 ChatGPT 主页和使用 ChatGPT 账号登录的 Codex Responses 认证入口。API Key 模式使用其他入口。",
-        (Endpoint("ChatGPT", "https://chatgpt.com/", "chatgpt-page"),
+        (Endpoint("ChatGPT", "https://chatgpt.com/", "chatgpt-page", max_bytes=32768),
          Endpoint("Codex", "https://chatgpt.com/backend-api/codex/responses", "codex-auth", post=True))),
 }
+
+
+_GEMINI_META_RE = re.compile(
+    r"""<meta\b[^>]*(?:(?:property|name)\s*=\s*["'](?:og:site_name|application-name|apple-mobile-web-app-title)["'][^>]*content\s*=\s*["'][^"']*gemini[^"']*["']|content\s*=\s*["'][^"']*gemini[^"']*["'][^>]*(?:property|name)\s*=\s*["'](?:og:site_name|application-name|apple-mobile-web-app-title)["'])""",
+    re.I,
+)
 
 
 def _page_text(body):
@@ -96,10 +103,13 @@ def _page_text(body):
     title_tag = re.search(r"<title\b[^>]*>(.*?)</title\s*>", page, re.I | re.S)
     title = unescape(title_tag[1]).casefold() if title_tag else ""
     # Legitimate application scripts can contain translated restriction messages.
+    # Strip both complete and truncated trailing script/style blocks.
     visible = re.sub(r"<(script|style|template|noscript)\b[^>]*>.*?</\1\s*>", " ", page,
                      flags=re.I | re.S)
+    visible = re.sub(r"<(script|style|template|noscript)\b[^>]*>.*$", " ", visible,
+                     flags=re.I | re.S)
     visible = " ".join(unescape(re.sub(r"<[^>]+>", " ", visible)).casefold().split())[:12000]
-    return title, visible
+    return title, visible, page
 
 
 def _restriction(text):
@@ -128,9 +138,10 @@ def validate(endpoint, code, content_type, body):
     """Return an empty string only for the expected service-specific response."""
     media = content_type.lower().partition(";")[0].strip()
     title = ""
+    page = ""
     data = None
     if media == "text/html":
-        title, visible = _page_text(body)
+        title, visible, page = _page_text(body)
         if title.strip().rstrip(".… ") == "just a moment":
             return "challenge"
         rejection = _restriction(visible)
@@ -151,8 +162,9 @@ def validate(endpoint, code, content_type, body):
     if endpoint.check in ("gemini-page", "chatgpt-page"):
         if media != "text/html":
             return "unexpected-content-type"
-        brand = "gemini" if endpoint.check == "gemini-page" else "chatgpt"
-        return "" if brand in title else "unexpected-page"
+        if endpoint.check == "gemini-page":
+            return "" if ("gemini" in title or _GEMINI_META_RE.search(page)) else "unexpected-page"
+        return "" if "chatgpt" in title else "unexpected-page"
     if endpoint.check == "claude-public":
         if media != "text/plain":
             return "unexpected-content-type"

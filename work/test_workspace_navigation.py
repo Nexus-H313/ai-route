@@ -475,9 +475,11 @@ class WorkspaceNavigation(unittest.TestCase):
         panel.controls["review_seconds"].set_active_id("120")
         panel.controls["manual_seconds"].set_active_id("900")
         panel.controls["full_seconds"].set_active_id("7200")
+        panel.controls["check_claude"].set_active(False)
         panel.themes["dark"].clicked()
         self.assertEqual(routes.preferences(), {"theme":"dark","auto_core":True,"fault_checks":False,"review_seconds":120,
-                                               "manual_seconds":900,"full_seconds":7200})
+                                               "manual_seconds":900,"full_seconds":7200,
+                                               "check_gemini":True,"check_claude":False,"check_openai":True})
         panel.themes["system"].clicked()
         w.navigate("overview"); w.auto_select.set_active(True)
         w.navigate("settings")

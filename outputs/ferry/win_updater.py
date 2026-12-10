@@ -29,6 +29,15 @@ STATE_FILE = "update-check.json"
 
 _VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:[-.](.+))?$", re.IGNORECASE)
 _SHA256_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r"Ferry\s*桌面安装包"
+    r"|[-*•]\s*(?:\*\*)?(?:Windows\s*10/11|Linux\s*\(Ubuntu|Linux\s*免\s*sudo)"
+    r"|(?:\*\*)?Full\s+Changelog(?:\*\*)?\s*:"
+    r"|#{1,3}\s*What'?s\s+Changed\s*$"
+    r")",
+    re.IGNORECASE,
+)
 _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 _DETACHED_PROCESS = 0x00000008
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -196,6 +205,23 @@ def parse_checksums(text):
     return sums
 
 
+def format_release_notes(text):
+    """Strip static installation boilerplate from release notes, keeping concise changelog lines."""
+    cleaned = []
+    for raw in (text or "").replace("\r\n", "\n").splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            if cleaned and cleaned[-1] != "":
+                cleaned.append("")
+            continue
+        if _BOILERPLATE_LINE_RE.match(stripped):
+            continue
+        cleaned.append(raw.rstrip())
+    while cleaned and cleaned[-1] == "":
+        cleaned.pop()
+    return "\n".join(cleaned).strip()
+
+
 def check_for_update(current=None, record=True):
     """Query GitHub Latest Release and return structured update metadata."""
     cur = (current or current_version()).strip().lstrip("vV")
@@ -223,7 +249,7 @@ def check_for_update(current=None, record=True):
         "tag": tag,
         "has_update": is_newer(latest, cur),
         "url": str(payload.get("html_url") or RELEASES_URL),
-        "notes": str(payload.get("body") or "").strip(),
+        "notes": format_release_notes(str(payload.get("body") or "")),
         "setup_url": str(setup_asset.get("browser_download_url") or ""),
         "setup_size": int(setup_asset.get("size") or 0),
         "checksum_url": str(checksum_asset.get("browser_download_url") or ""),

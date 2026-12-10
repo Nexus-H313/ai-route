@@ -177,6 +177,10 @@ class FaultListener:
                     with self.lock:
                         self.pending.clear()
                     break
+                if not storage.service_check_enabled(key):
+                    with self.lock:
+                        self.pending.pop(key, None)
+                    continue
                 try:
                     ran = routes.run_scan(scheduled=True, pool_target=key, dial_fault=True)
                 except (control.ControlError, RuntimeError, OSError, ValueError):

@@ -438,6 +438,38 @@ class LinuxUpdateBadgeUiTests(unittest.TestCase):
         win.tray_set_update(None)
         self.assertEqual(len(menu.get_children()), 3)
 
+    def test_settings_view_per_service_check_toggles_and_follow_hint(self):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gio, Gtk
+        import settings_view
+        import storage
+
+        app = Gio.Application.get_default()
+        if not isinstance(app, Gtk.Application) or not app.get_is_registered():
+            app = Gtk.Application(flags=Gio.ApplicationFlags.NON_UNIQUE)
+            app.register(None)
+        owner = Gtk.ApplicationWindow(application=app, title="Ferry")
+        owner.apply_setting = Mock()
+        owner.open_guide = Mock()
+        owner.open_available_update = Mock()
+        owner.check_updates = Mock()
+        self.addCleanup(owner.destroy)
+
+        view = settings_view.SettingsView(owner)
+        for key in ("check_gemini", "check_claude", "check_openai"):
+            self.assertIn(key, view.controls)
+
+        prefs = storage.preferences()
+        with patch.object(subscription, "enabled", return_value=True), \
+                patch.object(subscription, "general_follow", return_value="gemini"):
+            view.sync(prefs, True, True, "独立订阅", "gemini", "")
+            self.assertFalse(view.follow_hint.get_visible())
+            prefs_off = dict(prefs, check_gemini=False)
+            view.sync(prefs_off, True, True, "独立订阅", "gemini", "")
+            self.assertTrue(view.follow_hint.get_visible())
+            self.assertIn("Gemini", view.follow_hint.get_text())
+
 
 if __name__ == "__main__":
     unittest.main()

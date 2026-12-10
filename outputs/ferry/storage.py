@@ -21,11 +21,29 @@ STATE = DEFAULT_STATE
 PREFERENCE_CHOICES = {
     "fault_checks": (True, False),
     "auto_core": (True, False),
+    "check_gemini": (True, False),
+    "check_claude": (True, False),
+    "check_openai": (True, False),
     "review_seconds": (60, 120, 300),
     "full_seconds": (3600, 1800, 7200),
     "manual_seconds": (3600, 1800, 900),
     "theme": ("system", "light", "dark"),
 }
+
+SERVICE_CHECK_KEYS = {
+    "gemini": "check_gemini",
+    "claude": "check_claude",
+    "openai": "check_openai",
+}
+
+
+def service_check_enabled(preset, prefs=None):
+    """Return True when background checks are enabled for the given AI service."""
+    key = SERVICE_CHECK_KEYS.get(preset)
+    if not key:
+        return True
+    values = preferences() if prefs is None else prefs
+    return bool(values.get(key, True))
 
 
 def state_dir():
