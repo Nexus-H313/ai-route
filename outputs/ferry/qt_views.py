@@ -137,9 +137,10 @@ _SOURCE_CACHE = {"stamp": object(), "doc": {}}
 
 def _cached_source_doc():
     path = subscription.directory() / "source.json"
+    minute = int(time.time() // 60)
     try:
         st = path.stat()
-        stamp = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+        stamp = (str(path), st.st_ino, st.st_mtime_ns, st.st_size, minute)
     except FileNotFoundError:
         stamp = (str(path), None)
     if stamp != _SOURCE_CACHE["stamp"]:
@@ -1056,17 +1057,26 @@ class SourcesPage(QWidget):
             stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
         except FileNotFoundError:
             stamp = None
-        if stamp == self.stamp:
+        doc = _cached_source_doc()
+        view_stamp = (
+            stamp,
+            tuple(sorted(doc.get("excluded", {}).items())),
+            tuple(sorted(doc.get("all_unavailable", {}).items())),
+        )
+        if view_stamp == self.stamp:
             return
-        self.stamp = stamp
+        self.stamp = view_stamp
         while self.list_container.count():
             item = self.list_container.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        doc = _cached_source_doc()
         sources = doc.get("sources", [])
-        self.summary_lbl.setText(f"已添加的订阅 · {len(sources)}")
+        excluded_count = len(doc.get("excluded", {}))
+        summary = f"已添加的订阅 · {len(sources)}"
+        if excluded_count:
+            summary += f"（已自动暂停 {excluded_count} 份）"
+        self.summary_lbl.setText(summary)
         self.refresh_all_btn.setEnabled(bool(sources) and not self.busy)
         if not sources:
             self.list_container.addWidget(make_label("暂无订阅", "muted"))
@@ -1083,6 +1093,9 @@ class SourcesPage(QWidget):
             col = QVBoxLayout()
             col.setSpacing(4)
             col.addWidget(ElidedLabel(src["label"], "navName"))
+            status_note = subscription.source_status_note(doc, src)
+            if status_note:
+                col.addWidget(make_label(status_note, "warning"))
             quota, expiry, fraction = _quota_summary(src.get("usage", {}))
             col.addWidget(make_label(quota, "muted"))
             if fraction is not None:

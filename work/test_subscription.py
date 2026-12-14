@@ -1172,5 +1172,35 @@ class SubscriptionTest(unittest.TestCase):
         self.assertEqual(route_tool.scoped_file("report","gemini"),"report.json")
 
 
+    def test_exhausted_and_expired_source_excluded_then_immediately_restored_on_refresh(self):
+        self.listener.subscription_info = {
+            "/profile?token=local-test": "upload=20;download=30;total=100;expire=0",
+            "/profile?token=local-test2": "upload=10;download=10;total=100;expire=0",
+        }
+        self.add_two()
+        self.assertEqual(set(control.discover().nodes), {"A", "B", "【同事】A"})
+        # Exhaust the first source: live core immediately drops its nodes and keeps the active source.
+        self.start.reset_mock()
+        self.listener.subscription_info["/profile?token=local-test"] = "upload=60;download=40;total=100;expire=0"
+        msg = route_tool.change_source("refresh", label="我的")
+        self.assertIn("已自动暂停：我的", msg)
+        self.assertEqual(set(control.discover().nodes), {"【同事】A"})
+        self.start.assert_called_once()
+        # Top up the first source and manually refresh: immediately re-included in live core and rescanned.
+        self.start.reset_mock()
+        self.listener.subscription_info["/profile?token=local-test"] = "upload=0;download=0;total=100;expire=0"
+        msg = route_tool.change_source("refresh", label="我的")
+        self.assertIn("已恢复纳入：我的", msg)
+        self.assertEqual(set(control.discover().nodes), {"A", "B", "【同事】A"})
+        self.start.assert_called_once()
+        # Expire the second source: immediately excluded while first remains active.
+        self.start.reset_mock()
+        self.listener.subscription_info["/profile?token=local-test2"] = "upload=10;download=10;total=100;expire=1"
+        msg = route_tool.change_source("refresh", label="同事")
+        self.assertIn("已自动暂停：同事", msg)
+        self.assertEqual(set(control.discover().nodes), {"A", "B"})
+        self.start.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1035,12 +1035,29 @@ def change_source(action, url=None, label=None):
         else:
             raise ValueError("未知订阅操作")
         if doc:
+            prev_excluded = set(previous.get("excluded", ()))
+            curr_excluded = set(doc.get("excluded", ()))
+            restored = [s["label"] for s in doc["sources"] if s["id"] in prev_excluded and s["id"] not in curr_excluded]
+            paused_now = [s["label"] for s in doc["sources"] if s["id"] in curr_excluded and s["id"] not in prev_excluded]
+            notes = []
+            if restored:
+                notes.append("已恢复纳入：" + "、".join(restored))
+            if paused_now:
+                notes.append("已自动暂停：" + "、".join(paused_now))
+            elif curr_excluded:
+                notes.append(f"已自动暂停 {len(curr_excluded)} 份无额度/到期订阅")
+            elif doc.get("all_unavailable"):
+                notes.append("所有订阅均无额度或已到期，暂保留现有线路")
             message = (f"{len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路"
                        f" · 跳过 {doc['skipped']} 项。本地代理 127.0.0.1:{subscription.proxy_port()}")
+            if notes:
+                message += " · " + "；".join(notes)
             if warning:
                 message += " · " + warning
             if subscription.stopped():
                 message = f"已保存 {len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路。点「启动代理」后生效。"
+                if notes:
+                    message += " " + "；".join(notes)
                 if warning:
                     message += " " + warning
             elif not previous:

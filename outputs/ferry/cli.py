@@ -126,10 +126,14 @@ def main(routes):
         if args.action == "status":
             doc = subscription.load()
             if doc:
-                print(f"{len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路 · 127.0.0.1:{subscription.proxy_port()}")
+                excluded_count = len(doc.get("excluded", {}))
+                suffix = f"（已自动暂停 {excluded_count} 份）" if excluded_count else ""
+                print(f"{len(doc['sources'])} 份订阅{suffix} · {len(doc['nodes'])} 条线路 · 127.0.0.1:{subscription.proxy_port()}")
                 for src in doc["sources"]:
-                    warning = subscription.refresh_warning(src)
-                    print(f"{src['label']}　{len(src['nodes'])} 条　更新于 {routes.change_time(src['updated'])}" + (" · " + warning if warning else ""))
+                    extras = [part for part in (subscription.source_status_note(doc, src),
+                                                subscription.refresh_warning(src)) if part]
+                    print(f"{src['label']}　{len(src['nodes'])} 条　更新于 {routes.change_time(src['updated'])}"
+                          + (" · " + " · ".join(extras) if extras else ""))
             else:
                 print(control.source_prompt())
             return

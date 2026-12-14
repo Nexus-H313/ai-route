@@ -457,6 +457,39 @@ class QtGuiSmokeTest(unittest.TestCase):
                     win.tray.hide()
                 win.close()
 
+    def test_qt_management_page_shows_paused_status_for_exhausted_subscription(self):
+        import qt_app
+        import qt_views
+        from PySide6.QtWidgets import QLabel
+
+        now = time.time()
+        doc = sub.pool("qt-p1", [
+            {"id": "sa", "label": "已耗尽机场", "url": "https://a.invalid/sub",
+             "nodes": [{"name": "A1", "type": "http", "server": "127.0.0.1", "port": 8081}],
+             "skipped": 0, "updated": now, "attempt": 0, "prefix": False,
+             "usage": {"upload": 60, "download": 40, "total": 100, "expire": 0}},
+            {"id": "sb", "label": "可用机场", "url": "https://b.invalid/sub",
+             "nodes": [{"name": "B1", "type": "http", "server": "127.0.0.1", "port": 8082}],
+             "skipped": 0, "updated": now, "attempt": 0, "prefix": True,
+             "usage": {"upload": 10, "download": 10, "total": 100, "expire": 0}},
+        ])
+        sub.write_private("power.json", {"enabled": False})
+        sub.save(doc)
+        qt_views._SOURCE_CACHE["stamp"] = object()
+        with patch.object(qt_app.power, "managed_unit", return_value=None):
+            win = qt_app.FerryMainWindow()
+            try:
+                win.navigate("sources")
+                win.sources_page.refresh()
+                self.assertIn("已自动暂停 1 份", win.sources_page.summary_lbl.text())
+                texts = [lbl.text() for lbl in win.sources_page.findChildren(QLabel)]
+                self.assertTrue(any("流量已用尽 · 已自动暂停线路" in t for t in texts), texts)
+            finally:
+                win.timer.stop()
+                if win.tray is not None:
+                    win.tray.hide()
+                win.close()
+
     def test_qt_main_window_navigates_all_pages_and_renders_report(self):
         import qt_app
         import qt_theme
@@ -879,6 +912,119 @@ class WindowsRealIntegrationTest(unittest.TestCase):
                 self.assertGreater(pid, 0)
                 with socket.create_connection(("127.0.0.1", ports["HK-探测"]), timeout=2):
                     pass
+
+
+class SubscriptionQuotaExclusionTest(unittest.TestCase):
+    def test_source_unavailable_reason_quota_and_expiry(self):
+        now = 1800000000  # 2027-01-15 UTC
+        self.assertEqual(sub.source_unavailable_reason({}, now=now), "")
+        self.assertEqual(sub.source_unavailable_reason({"usage": {}}, now=now), "")
+        # Unlimited (total=0) or partial quota remaining must never be excluded.
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"upload": 500, "download": 500, "total": 0}}, now=now), "")
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"upload": 40, "download": 59, "total": 100, "expire": 0}}, now=now), "")
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"remaining": 1}}, now=now), "")
+        # Exhausted via total or remaining.
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"upload": 40, "download": 60, "total": 100}}, now=now), "exhausted")
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"download": 100, "total": 100}}, now=now), "exhausted")
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"remaining": 0}}, now=now), "exhausted")
+        # Expired via Unix timestamp or expires_on date string.
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"expire": now}}, now=now), "expired")
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"expire": now + 60}}, now=now), "")
+        from datetime import date, timedelta
+        today = date.fromtimestamp(now)
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"expires_on": today.isoformat()}}, now=now), "")
+        self.assertEqual(sub.source_unavailable_reason({"usage": {"expires_on": (today - timedelta(days=1)).isoformat()}}, now=now), "expired")
+        # Both exhausted and expired.
+        self.assertEqual(
+            sub.source_unavailable_reason({"usage": {"upload": 50, "download": 50, "total": 100, "expire": now - 10}}, now=now),
+            "exhausted_expired",
+        )
+
+    def test_pool_auto_excludes_restores_preserves_aliases_and_falls_back(self):
+        now = 1800000000
+        def make_src(sid, label, node_names, usage, prefix=False, aliases=None):
+            src = {
+                "id": sid, "label": label, "prefix": prefix, "usage": usage,
+                "nodes": [{"name": n, "type": "http", "server": "127.0.0.1", "port": 8080} for n in node_names],
+            }
+            if aliases is not None:
+                src["aliases"] = dict(aliases)
+            return src
+
+        src_a = make_src("a", "机场A", ["SG-01", "JP-01"], {"upload": 60, "download": 40, "total": 100, "expire": 0},
+                         prefix=False, aliases={"SG-01": "SG-01", "JP-01": "JP-01"})
+        src_b = make_src("b", "机场B", ["SG-01", "US-01"], {"upload": 10, "download": 10, "total": 100, "expire": 0},
+                         prefix=True)
+        doc = sub.pool("pool-1", [src_a, src_b], now=now)
+        # Source A is exhausted and excluded; Source B stays active and does not steal A's aliases.
+        self.assertEqual(doc["excluded"], {"a": "exhausted"})
+        self.assertEqual(doc["all_unavailable"], {})
+        self.assertEqual([n["name"] for n in doc["nodes"]], ["【机场B】SG-01", "【机场B】US-01"])
+        self.assertEqual(src_a["aliases"], {"SG-01": "SG-01", "JP-01": "JP-01"})
+        self.assertIn("流量已用尽", sub.source_status_note(doc, src_a))
+        self.assertEqual(sub.source_status_note(doc, src_b), "")
+
+        # Once Source A has quota again, its nodes re-enter with identical original aliases.
+        src_a["usage"] = {"upload": 0, "download": 0, "total": 100, "expire": 0}
+        restored = sub.pool("pool-1", [src_a, src_b], now=now)
+        self.assertEqual(restored["excluded"], {})
+        self.assertEqual([n["name"] for n in restored["nodes"]], ["SG-01", "JP-01", "【机场B】SG-01", "【机场B】US-01"])
+
+        # When ALL sources are unavailable, keep all nodes so the proxy core never empties out.
+        src_a["usage"] = {"upload": 100, "download": 0, "total": 100}
+        src_b["usage"] = {"expire": now - 10}
+        fallback = sub.pool("pool-1", [src_a, src_b], now=now)
+        self.assertEqual(fallback["excluded"], {})
+        self.assertEqual(fallback["all_unavailable"], {"a": "exhausted", "b": "expired"})
+        self.assertEqual(len(fallback["nodes"]), 4)
+        self.assertIn("暂保留线路", sub.source_status_note(fallback, src_a))
+        self.assertIn("订阅已到期", sub.source_status_note(fallback, src_b))
+
+    def test_manual_refresh_immediately_excludes_and_restores_without_node_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "ferry"
+            with patch.dict(os.environ, XDG_STATE_HOME=tmp, LOCALAPPDATA=tmp), \
+                    patch.object(route_tool, "STATE", state_root), \
+                    patch.object(sub, "apply_pool", side_effect=lambda old, doc: (sub.save(doc), doc)[1]) as apply_mock, \
+                    patch.object(sub, "check_file"), \
+                    patch.object(route_tool, "start_worker") as wake:
+                sub.write_private("power.json", {"enabled": True})
+                nodes_a = [{"name": "A1", "type": "http", "server": "127.0.0.1", "port": 8081}]
+                nodes_b = [{"name": "B1", "type": "http", "server": "127.0.0.1", "port": 8082}]
+                initial = sub.pool("p1", [
+                    {"id": "sa", "label": "主订阅", "url": "https://a.invalid/sub", "nodes": nodes_a,
+                     "skipped": 0, "updated": time.time(), "attempt": 0, "prefix": False,
+                     "usage": {"upload": 10, "download": 10, "total": 100, "expire": 0}},
+                    {"id": "sb", "label": "备用订阅", "url": "https://b.invalid/sub", "nodes": nodes_b,
+                     "skipped": 0, "updated": time.time(), "attempt": 0, "prefix": True,
+                     "usage": {"upload": 10, "download": 10, "total": 100, "expire": 0}},
+                ])
+                sub.save(initial)
+
+                def fake_download(url, *, usage=None):
+                    if url == "https://a.invalid/sub":
+                        usage.update(usage_a)
+                        return list(nodes_a), 0
+                    usage.update({"upload": 10, "download": 10, "total": 100, "expire": 0})
+                    return list(nodes_b), 0
+
+                # 1) Refresh reports Source A exhausted (same raw nodes!) -> immediately excluded & rescanned.
+                usage_a = {"upload": 50, "download": 50, "total": 100, "expire": 0}
+                with patch.object(sub, "download", side_effect=fake_download):
+                    msg = route_tool.change_source("refresh", label="主订阅")
+                self.assertIn("已自动暂停：主订阅", msg)
+                self.assertEqual([n["name"] for n in sub.load()["nodes"]], ["【备用订阅】B1"])
+                self.assertEqual(apply_mock.call_count, 1)
+                self.assertEqual(wake.call_count, 1)
+
+                # 2) User tops up Source A and refreshes (same raw nodes!) -> immediately restored & rescanned.
+                usage_a = {"upload": 0, "download": 0, "total": 100, "expire": 0}
+                with patch.object(sub, "download", side_effect=fake_download):
+                    msg = route_tool.change_source("refresh", label="主订阅")
+                self.assertIn("已恢复纳入：主订阅", msg)
+                self.assertEqual([n["name"] for n in sub.load()["nodes"]], ["A1", "【备用订阅】B1"])
+                self.assertEqual(apply_mock.call_count, 2)
+                self.assertEqual(wake.call_count, 2)
 
 
 if __name__ == "__main__":

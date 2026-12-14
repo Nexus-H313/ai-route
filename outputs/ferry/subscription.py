@@ -1,5 +1,6 @@
 """Private subscription storage and the independent loopback proxy instance."""
 import contextlib
+from datetime import date
 import errno
 import hashlib
 import http.client
@@ -118,8 +119,66 @@ def load():
     return pool(data["id"], data["sources"])
 
 
-def pool(identity, sources):
-    """Keep existing aliases stable even when two providers use the same name."""
+def source_unavailable_reason(src, now=None):
+    """Return 'exhausted', 'expired', 'exhausted_expired', or '' from reported quota/expiry."""
+    usage = src.get("usage")
+    if not isinstance(usage, dict) or not usage:
+        return ""
+    now = time.time() if now is None else now
+    exhausted = False
+    total = usage.get("total")
+    if isinstance(total, int) and total > 0:
+        if "upload" in usage or "download" in usage:
+            used = (usage.get("upload") or 0) + (usage.get("download") or 0)
+            exhausted = used >= total
+        elif isinstance(usage.get("remaining"), (int, float)):
+            exhausted = usage["remaining"] <= 0
+    elif isinstance(usage.get("remaining"), (int, float)):
+        exhausted = usage["remaining"] <= 0
+    expired = False
+    expire = usage.get("expire")
+    if isinstance(expire, int) and expire > 0:
+        expired = now >= expire
+    elif isinstance(usage.get("expires_on"), str) and usage["expires_on"]:
+        expired = date.fromtimestamp(now).isoformat() > usage["expires_on"]
+    if exhausted and expired:
+        return "exhausted_expired"
+    if exhausted:
+        return "exhausted"
+    if expired:
+        return "expired"
+    return ""
+
+
+_UNAVAILABLE_LABELS = {
+    "exhausted": "流量已用尽",
+    "expired": "订阅已到期",
+    "exhausted_expired": "流量已用尽且已到期",
+}
+
+
+def source_status_note(doc, src):
+    """Human-readable status note when a subscription is excluded or all sources are unavailable."""
+    sid = src.get("id")
+    excluded = doc.get("excluded", {})
+    if sid in excluded:
+        label = _UNAVAILABLE_LABELS.get(excluded[sid], "订阅不可用")
+        return f"{label} · 已自动暂停线路（恢复额度后更新即可纳入）"
+    all_unavail = doc.get("all_unavailable", {})
+    if sid in all_unavail:
+        label = _UNAVAILABLE_LABELS.get(all_unavail[sid], "订阅不可用")
+        return f"{label} · 当前无其他可用订阅，暂保留线路"
+    return ""
+
+
+def pool(identity, sources, *, now=None):
+    """Keep existing aliases stable even when two providers use the same name.
+
+    Sources whose reported quota is exhausted or whose subscription has expired
+    are automatically excluded from active routing and probing while at least
+    one other source remains available, and automatically re-included once
+    quota/validity is restored.
+    """
     occupied = set()
     owners = {}
     nodes = []
@@ -127,7 +186,16 @@ def pool(identity, sources):
         saved = src.get("aliases", {})
         src["aliases"] = {n["name"]:saved[n["name"]] for n in src["nodes"] if n["name"] in saved}
         occupied.update(src["aliases"].values())
+    unavailable = {}
     for src in sources:
+        reason = source_unavailable_reason(src, now=now)
+        if reason:
+            unavailable[src["id"]] = reason
+    has_active = any(src["id"] not in unavailable for src in sources)
+    excluded = dict(unavailable) if has_active else {}
+    all_unavailable = {} if has_active else dict(unavailable)
+    for src in sources:
+        active = src["id"] not in excluded
         for node in src["nodes"]:
             name = node["name"]
             alias = src["aliases"].get(name)
@@ -140,9 +208,11 @@ def pool(identity, sources):
                     suffix += 1
                 occupied.add(alias)
                 src["aliases"][name] = alias
-            nodes.append(dict(node, name=alias))
-            owners[alias] = src["id"]
+            if active:
+                nodes.append(dict(node, name=alias))
+                owners[alias] = src["id"]
     return {"id":identity, "sources":sources, "nodes":nodes, "owners":owners,
+            "excluded":excluded, "all_unavailable":all_unavailable,
             "skipped":sum(src.get("skipped",0) for src in sources)}
 
 
@@ -650,7 +720,11 @@ def apply_pool(old, doc):
     live = current_uplink()
     with rendered_file(doc, uplink=live) as f:
         check_file(f.name)
-        if old and old["nodes"] == doc["nodes"] and len(previous) == len(GROUPS) and desktop_routes.selector(doc["nodes"]) in runtime:
+        eligible, _ = eligible_nodes(doc, engine_state()["name"])
+        runtime_matches = (len(previous) == len(GROUPS)
+                           and desktop_routes.selector(doc["nodes"]) in runtime
+                           and all(set(runtime.get(g, {}).get("all", ())) == set(eligible) for g in GROUPS.values()))
+        if old and old["nodes"] == doc["nodes"] and runtime_matches:
             systemctl("enable", "--now")
             wait_ready()
             if persist:
@@ -790,6 +864,16 @@ def commit_refresh(old, prepared):
         apply_pool(old, doc)
     elif doc != old:
         save(doc)
+    elif doc.get("excluded") and not stopped():
+        # Handle time-based expiry crossing between refreshes while the live core
+        # still serves nodes from a now-expired source.
+        try:
+            runtime = api_get("/proxies")["proxies"]
+            eligible, _ = eligible_nodes(doc, engine_state()["name"])
+            if any(set(runtime.get(g, {}).get("all", ())) != set(eligible) for g in GROUPS.values()):
+                apply_pool(old, doc)
+        except control.ControlError:
+            pass
     if error:
         raise control.ControlError(error)
     return doc, message
@@ -899,7 +983,12 @@ def discover(preset):
     engine = engine_state()["name"]
     nodes, skipped = eligible_nodes(doc, engine)
     if set(group["all"]) != set(nodes):
-        raise control.ControlError("独立代理正在更新，请稍后复测。")
+        all_aliases = {alias for src in doc["sources"] for alias in src.get("aliases", {}).values()}
+        if doc.get("excluded") and set(group["all"]).issubset(all_aliases):
+            apply_pool(doc, doc)
+            group = api_get("/proxies/" + selector)
+        if set(group["all"]) != set(nodes):
+            raise control.ControlError("独立代理正在更新，请稍后复测。")
     uplink_info = current_uplink() if platform_ops.IS_WINDOWS else None
     iface = uplink_info["interface"] if uplink_info else control._uplink({})
     inventory = Inventory(selector, group["now"], nodes, skipped, iface, profile_id(doc, engine),

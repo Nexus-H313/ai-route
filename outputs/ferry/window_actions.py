@@ -30,20 +30,30 @@ class WindowActionsMixin:
             stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
         except FileNotFoundError:
             stamp = None
-        if self.source_stamp != stamp:
+        minute = int(time.time() // 60)
+        if not isinstance(self.source_stamp, tuple) or self.source_stamp[:2] != (stamp, minute):
             doc = subscription.load()
-            records = []
-            for src in doc.get("sources", []):
-                kind = "本地文件" if "path" in src else "订阅链接"
-                detail = f"{kind} · {len(src['nodes'])} 条线路 · 节点更新于 {clock(src['updated'])}"
-                warning = subscription.refresh_warning(src)
-                if warning:
-                    detail += "\n" + warning
-                records.append((src["label"], detail, src.get("usage", {})))
-            self.management.set_sources(records)
-            self.management.set_core_nodes(doc.get("nodes", []))
-            self.source_stamp = stamp
-            self.source_id = doc.get("id")
+            view_sig = (
+                stamp,
+                tuple(sorted(doc.get("excluded", {}).items())),
+                tuple(sorted(doc.get("all_unavailable", {}).items())),
+            )
+            if not isinstance(self.source_stamp, tuple) or self.source_stamp[2] != view_sig:
+                records = []
+                for src in doc.get("sources", []):
+                    kind = "本地文件" if "path" in src else "订阅链接"
+                    detail = f"{kind} · {len(src['nodes'])} 条线路 · 节点更新于 {clock(src['updated'])}"
+                    status_note = subscription.source_status_note(doc, src)
+                    if status_note:
+                        detail += "\n" + status_note
+                    warning = subscription.refresh_warning(src)
+                    if warning:
+                        detail += "\n" + warning
+                    records.append((src["label"], detail, src.get("usage", {})))
+                self.management.set_sources(records)
+                self.management.set_core_nodes(doc.get("nodes", []))
+                self.source_id = doc.get("id")
+            self.source_stamp = (stamp, minute, view_sig)
         if page == "proxy":
             engine = subscription.engine_state()["name"]
             powered = self.power_state == "running"
