@@ -1175,7 +1175,7 @@ class SubscriptionTest(unittest.TestCase):
     def test_exhausted_and_expired_source_excluded_then_immediately_restored_on_refresh(self):
         self.listener.subscription_info = {
             "/profile?token=local-test": "upload=20;download=30;total=100;expire=0",
-            "/profile?token=local-test2": "upload=10;download=10;total=100;expire=0",
+            "/second?token=local-test": "upload=10;download=10;total=100;expire=0",
         }
         self.add_two()
         self.assertEqual(set(control.discover().nodes), {"A", "B", "【同事】A"})
@@ -1195,7 +1195,7 @@ class SubscriptionTest(unittest.TestCase):
         self.start.assert_called_once()
         # Expire the second source: immediately excluded while first remains active.
         self.start.reset_mock()
-        self.listener.subscription_info["/profile?token=local-test2"] = "upload=10;download=10;total=100;expire=1"
+        self.listener.subscription_info["/second?token=local-test"] = "upload=10;download=10;total=100;expire=1000000000"
         msg = route_tool.change_source("refresh", label="同事")
         self.assertIn("已自动暂停：同事", msg)
         self.assertEqual(set(control.discover().nodes), {"A", "B"})
