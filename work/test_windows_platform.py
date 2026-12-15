@@ -61,7 +61,7 @@ class WindowsPlatformTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
-        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp))
+        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp, APPDATA=self.temp))
         self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp) / "ferry"))
 
     def test_parse_win_uplink_prefers_physical_ipv4_over_virtual_and_supports_ipv6(self):
@@ -434,7 +434,7 @@ class QtGuiSmokeTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
-        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp))
+        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp, APPDATA=self.temp))
         self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp) / "ferry"))
 
     def test_qt_displays_region_refusal_even_with_successful_anonymous_probes(self):
@@ -676,7 +676,7 @@ class WindowsRealIntegrationTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
-        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp))
+        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, LOCALAPPDATA=self.temp, APPDATA=self.temp))
         self.stack.enter_context(patch.object(route_tool, "STATE", platform_ops.default_state_dir()))
 
     def test_real_atomic_write_unicode_and_overwrite(self):
@@ -983,7 +983,7 @@ class SubscriptionQuotaExclusionTest(unittest.TestCase):
     def test_manual_refresh_immediately_excludes_and_restores_without_node_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_root = Path(tmp) / "ferry"
-            with patch.dict(os.environ, XDG_STATE_HOME=tmp, LOCALAPPDATA=tmp), \
+            with patch.dict(os.environ, XDG_STATE_HOME=tmp, LOCALAPPDATA=tmp, APPDATA=tmp), \
                     patch.object(route_tool, "STATE", state_root), \
                     patch.object(sub, "apply_pool", side_effect=lambda old, doc: (sub.save(doc), doc)[1]) as apply_mock, \
                     patch.object(sub, "check_file"), \
@@ -1025,6 +1025,93 @@ class SubscriptionQuotaExclusionTest(unittest.TestCase):
                 self.assertEqual([n["name"] for n in sub.load()["nodes"]], ["A1", "【备用订阅】B1"])
                 self.assertEqual(apply_mock.call_count, 2)
                 self.assertEqual(wake.call_count, 2)
+
+    def test_jms_url_auto_normalizes_to_clash_format(self):
+        import subscription_parser as sp
+        base = "https://jmssub.net/members/getsub.php?service=12345&id=abc-def"
+        self.assertEqual(sp.normalize_jms_url(base), base + "&format=clash")
+        self.assertEqual(sp.normalize_jms_url(base + "&format=clash"), base + "&format=clash")
+        self.assertEqual(
+            sp.normalize_jms_url(base + "&usedomains=1"),
+            base + "&usedomains=1&format=clash",
+        )
+        other = "https://example.com/members/getsub.php?service=12345&id=abc-def"
+        self.assertEqual(sp.normalize_jms_url(other), other)
+
+        seen_urls = []
+        sample_yaml = b"proxies:\n  - {name: JMS-1, type: http, server: 198.51.100.1, port: 8080}\n"
+
+        class FakeResp:
+            headers = {}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self, n=-1):
+                return sample_yaml
+
+        def fake_open(req, timeout=15):
+            seen_urls.append(req.full_url)
+            return FakeResp()
+
+        with patch.object(sp, "fetch_jms_usage", return_value={}):
+            nodes, skipped = sp.download(base, usage={}, open_fn=fake_open)
+        self.assertEqual(seen_urls, [base + "&format=clash"])
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(skipped, 0)
+
+    def test_restore_groups_picks_healthy_fallback_and_closes_stale_on_eviction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "ferry"
+            with patch.dict(os.environ, XDG_STATE_HOME=tmp, LOCALAPPDATA=tmp, APPDATA=tmp), \
+                    patch.object(route_tool, "STATE", state_root):
+                doc = sub.pool("p-evict", [
+                    {"id": "stale", "label": "失效缓存", "url": "https://a.invalid/sub",
+                     "nodes": [{"name": "M1", "type": "http", "server": "198.51.100.1", "port": 8080}],
+                     "skipped": 0, "updated": 1, "attempt": 100, "refresh_error": "更新失败", "prefix": False,
+                     "usage": {"upload": 90, "download": 0, "total": 100, "expire": 0}},
+                    {"id": "exhausted", "label": "已耗尽", "url": "https://b.invalid/sub",
+                     "nodes": [{"name": "T1", "type": "http", "server": "198.51.100.2", "port": 8080}],
+                     "skipped": 0, "updated": 1, "attempt": 0, "prefix": True,
+                     "usage": {"upload": 100, "download": 0, "total": 100, "expire": 0}},
+                    {"id": "healthy", "label": "Socks", "url": "https://c.invalid/sub",
+                     "nodes": [
+                         {"name": "C1", "type": "http", "server": "198.51.100.3", "port": 8080},
+                         {"name": "C2", "type": "http", "server": "198.51.100.4", "port": 8080},
+                     ],
+                     "skipped": 0, "updated": 1, "attempt": 0, "prefix": True,
+                     "usage": {"upload": 0, "download": 10, "total": 1000, "reset_day": 10}},
+                ])
+                sub.save(doc)
+                storage.save_json(storage.scoped_file("report", "claude"), {
+                    "preset": "claude",
+                    "standby": "【Socks】C2",
+                    "table": [{"name": "【Socks】C2", "ready": True, "samples": 4, "error": ""}],
+                })
+                all_nodes = ["M1", "【Socks】C1", "【Socks】C2"]
+                web_tag = sub.desktop_routes.selector(doc["nodes"])
+                runtime = {
+                    "proxies": {
+                        "AI-ROUTE": {"all": all_nodes, "now": "M1"},
+                        "AI-ROUTE-CLAUDE": {"all": all_nodes, "now": "M1"},
+                        "AI-ROUTE-GPT": {"all": all_nodes, "now": "【Socks】C1"},
+                        web_tag: {"all": list(sub.GROUPS.values()), "now": "AI-ROUTE"},
+                    }
+                }
+                puts = []
+                closed = []
+                with patch.object(sub, "api_get", return_value=runtime), \
+                        patch.object(sub, "api_put", side_effect=lambda ep, body: puts.append((ep, body))), \
+                        patch.object(sub, "close_stale_connections", side_effect=lambda g, t: closed.append((g, t))):
+                    sub.restore_groups(doc, {
+                        "AI-ROUTE": "【已耗尽】T1",
+                        "AI-ROUTE-CLAUDE": "【已耗尽】T1",
+                        "AI-ROUTE-GPT": "【Socks】C1",
+                    })
+                self.assertIn(("/proxies/AI-ROUTE", {"name": "【Socks】C1"}), puts)
+                self.assertIn(("/proxies/AI-ROUTE-CLAUDE", {"name": "【Socks】C2"}), puts)
+                self.assertNotIn("/proxies/AI-ROUTE-GPT", [ep for ep, _ in puts])
+                self.assertEqual(closed, [("AI-ROUTE", "【Socks】C1"), ("AI-ROUTE-CLAUDE", "【Socks】C2")])
 
 
 if __name__ == "__main__":

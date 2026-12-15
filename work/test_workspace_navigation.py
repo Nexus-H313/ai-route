@@ -38,7 +38,7 @@ class WorkspaceNavigation(unittest.TestCase):
         st=ExitStack()
         self.addCleanup(st.close)
         temp=st.enter_context(tempfile.TemporaryDirectory())
-        st.enter_context(patch.dict(os.environ,XDG_STATE_HOME=temp))
+        st.enter_context(patch.dict(os.environ,XDG_STATE_HOME=temp,LOCALAPPDATA=temp,APPDATA=temp))
         st.enter_context(patch.object(routes,"STATE",Path(temp)/"ferry"))
         self.runtime = st.enter_context(patch.object(routes.power, "runtime_state", return_value="running"))
         self.start=st.enter_context(patch.object(routes,"start_worker"))

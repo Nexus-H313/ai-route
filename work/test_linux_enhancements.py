@@ -32,7 +32,7 @@ class LinuxUpdaterTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(patch.stopall)
         root = Path(self.temp.name)
-        patch.dict(os.environ, XDG_STATE_HOME=str(root)).start()
+        patch.dict(os.environ, XDG_STATE_HOME=str(root), LOCALAPPDATA=str(root), APPDATA=str(root)).start()
         patch.object(storage, "STATE", root / "ferry").start()
         patch.object(storage, "state_dir", return_value=root / "ferry").start()
         patch.object(subscription, "enabled", return_value=False).start()
@@ -297,7 +297,8 @@ class KdeProxyTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(patch.stopall)
-        patch.dict(os.environ, XDG_STATE_HOME=self.temp.name, XDG_DATA_HOME=self.temp.name, XDG_CURRENT_DESKTOP="KDE").start()
+        patch.dict(os.environ, XDG_STATE_HOME=self.temp.name, XDG_DATA_HOME=self.temp.name,
+                   LOCALAPPDATA=self.temp.name, APPDATA=self.temp.name, XDG_CURRENT_DESKTOP="KDE").start()
         patch.object(subscription, "enabled", return_value=True).start()
         patch.object(subscription, "wait_ready").start()
 

@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener, getproxies, proxy_bypass_environment, urlopen
 
 import yaml
@@ -79,6 +79,27 @@ def _make_request(url):
 
 JMS_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?(?:jmssub\d*|justmysocks\d*)\.net$", re.I)
 JMS_COUNTER_HOSTS = ("justmysocks.net", "justmysocks5.net", "justmysocks3.net", "justmysocks2.net")
+
+
+def normalize_jms_url(url):
+    """Ensure Just My Socks getsub.php URLs request Clash YAML format."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not parsed.path.rstrip("/").lower().endswith("/members/getsub.php"):
+        return url
+    if not JMS_HOST_RE.match(host):
+        return url
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    keys = {k.lower(): v for k, v in pairs}
+    service = keys.get("service", "").strip()
+    ident = keys.get("id", "").strip()
+    if not service.isdigit() or not ident or any(c.isspace() for c in ident):
+        return url
+    if keys.get("format", "").strip().lower() == "clash":
+        return url
+    updated = [(k, v) for k, v in pairs if k.lower() != "format"]
+    updated.append(("format", "clash"))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(updated), parsed.fragment))
 
 
 def jms_counter_urls(url, *, hosts=None):
@@ -160,6 +181,7 @@ def fetch_jms_usage(url, *, open_fn=urlopen, local_proxy=None, hosts=None):
 
 
 def download(url, *, usage=None, open_fn=urlopen, local_proxy=None):
+    url = normalize_jms_url(url)
     parsed = urlsplit(url)
     if (len(url) > 8192 or parsed.scheme not in ("http", "https")
             or not parsed.hostname or any(c.isspace() for c in url)):

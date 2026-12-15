@@ -623,7 +623,7 @@ def merge_source(sources, url, label, nodes, skipped, *, file_path=None, usage=N
 
 
 def activate(url, label=None):
-    url = (url or "").strip()
+    url = subscription_parser.normalize_jms_url((url or "").strip())
     old = load()
     usage = {}
     nodes, skipped = download(url, usage=usage)
@@ -755,16 +755,53 @@ def apply_pool(old, doc):
     return doc
 
 
+def _fallback_choice(preset, doc, eligible):
+    """Choose the best surviving node when a group's prior selection was evicted."""
+    try:
+        import storage
+        report = storage.read_json(storage.scoped_file("report", preset))
+    except (OSError, ValueError, ImportError):
+        report = {}
+    if isinstance(report, dict):
+        standby = report.get("standby")
+        if standby in eligible:
+            return standby
+        table = report.get("table") or ()
+        for row in table:
+            name = row.get("name")
+            if name in eligible and row.get("ready") and row.get("transport_level") != "high" and not row.get("error"):
+                return name
+        for row in table:
+            name = row.get("name")
+            if name in eligible and not row.get("error") and (row.get("samples") or 0) > 0:
+                return name
+    healthy_sources = {src["id"] for src in doc.get("sources", []) if not src.get("attempt")}
+    owners = doc.get("owners", {})
+    for name in eligible:
+        if owners.get(name) in healthy_sources:
+            return name
+    return next(iter(eligible), None)
+
+
 def restore_groups(doc, previous):
     runtime = api_get("/proxies")["proxies"]
     eligible, _ = eligible_nodes(doc, engine_state()["name"])
-    for group in GROUPS.values():
+    for preset, group in GROUPS.items():
         state = runtime.get(group, {})
         if set(state.get("all", ())) != set(eligible):
             raise control.ControlError("独立代理节点与订阅不一致。")
-        choice = previous.get(group, previous.get(GROUP))
-        if choice in eligible and choice != state.get("now"):
-            api_put("/proxies/" + group, {"name":choice})
+        prior = previous.get(group)
+        choice = prior if prior is not None else previous.get(GROUP)
+        if choice in eligible:
+            if choice != state.get("now"):
+                api_put("/proxies/" + group, {"name":choice})
+        elif prior is not None:
+            fallback = _fallback_choice(preset, doc, eligible)
+            if fallback and fallback != state.get("now"):
+                api_put("/proxies/" + group, {"name":fallback})
+            active = fallback or state.get("now")
+            if active:
+                close_stale_connections(group, active)
 
 
     tag = desktop_routes.selector(doc["nodes"])
@@ -985,7 +1022,10 @@ def discover(preset):
     if set(group["all"]) != set(nodes):
         all_aliases = {alias for src in doc["sources"] for alias in src.get("aliases", {}).values()}
         if doc.get("excluded") and set(group["all"]).issubset(all_aliases):
-            apply_pool(doc, doc)
+            with source_lock():
+                doc = load()
+                nodes, skipped = eligible_nodes(doc, engine)
+                apply_pool(doc, doc)
             group = api_get("/proxies/" + selector)
         if set(group["all"]) != set(nodes):
             raise control.ControlError("独立代理正在更新，请稍后复测。")

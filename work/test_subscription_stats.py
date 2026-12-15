@@ -19,7 +19,7 @@ class SubscriptionStatsTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        env = patch.dict(os.environ, XDG_STATE_HOME=str(root), LOCALAPPDATA=str(root))
+        env = patch.dict(os.environ, XDG_STATE_HOME=str(root), LOCALAPPDATA=str(root), APPDATA=str(root))
         env.start()
         self.addCleanup(env.stop)
         state_root = platform_ops.default_state_dir()

@@ -47,7 +47,13 @@ class ImprovementsTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
-        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, XDG_RUNTIME_DIR=self.temp))
+        self.stack.enter_context(patch.dict(
+            os.environ,
+            XDG_STATE_HOME=self.temp,
+            XDG_RUNTIME_DIR=self.temp,
+            LOCALAPPDATA=self.temp,
+            APPDATA=self.temp,
+        ))
         self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp) / "ferry"))
 
     def test_safe_options_allows_shared_yaml_anchor_dag_and_rejects_cycles(self):

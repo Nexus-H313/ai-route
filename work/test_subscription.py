@@ -74,7 +74,13 @@ class SubscriptionTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
-        self.stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=self.temp, XDG_RUNTIME_DIR=self.temp))
+        self.stack.enter_context(patch.dict(
+            os.environ,
+            XDG_STATE_HOME=self.temp,
+            XDG_RUNTIME_DIR=self.temp,
+            LOCALAPPDATA=self.temp,
+            APPDATA=self.temp,
+        ))
         self.stack.enter_context(patch.object(route_tool, "STATE", Path(self.temp)/"ferry"))
         # These tests exercise an explicitly enabled proxy and its live cores.
         sub.write_private("power.json", {"enabled": True})

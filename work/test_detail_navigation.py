@@ -55,6 +55,7 @@ class DetailNavigation(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         temp = stack.enter_context(tempfile.TemporaryDirectory())
+        stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=temp, LOCALAPPDATA=temp, APPDATA=temp))
         stack.enter_context(patch.object(route_tool,"STATE",Path(temp)))
         stack.enter_context(patch.object(route_tool.control, "verge_configured", return_value=True))
         self.wake = stack.enter_context(patch.object(route_tool,"start_worker"))

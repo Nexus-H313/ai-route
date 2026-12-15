@@ -1,6 +1,7 @@
 """Claude supplementary diagnostics. All network and browser operations are stubbed."""
 import contextlib
 import io
+import os
 import pathlib
 import sys
 import tempfile
@@ -25,6 +26,7 @@ class ClaudeEnvironmentTests(unittest.TestCase):
         def stub(obj, name, **kwargs):
             return stack.enter_context(patch.object(obj, name, **kwargs))
         directory = stack.enter_context(tempfile.TemporaryDirectory())
+        stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=directory, LOCALAPPDATA=directory, APPDATA=directory))
         stub(tool, "STATE", new=pathlib.Path(directory))
         stub(tool, "start_worker")
         self.inventory = types.SimpleNamespace(
