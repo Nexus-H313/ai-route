@@ -530,7 +530,8 @@ class QtGuiSmokeTest(unittest.TestCase):
                     for col in range(table.columnCount()):
                         self.assertNotEqual(hdr.sectionResizeMode(col), QHeaderView.ResizeMode.ResizeToContents)
                 # Switch StatsPage to per-app traffic tab and render rows cleanly.
-                win.stats_page.mode_seg.set_value("apps")
+                win.stats_page.mode_seg._buttons["apps"].click()
+                self.assertIs(win.stats_page.table_stack.currentWidget(), win.stats_page.app_table)
                 win.stats_page._app_rows = [
                     {"app": "Chrome", "connections": 12, "upload": 1024, "download": 9216, "bytes": 10240, "share": 0.75},
                     {"app": "Antigravity", "connections": 4, "upload": 2048, "download": 1365, "bytes": 3413, "share": 0.25},
@@ -539,7 +540,7 @@ class QtGuiSmokeTest(unittest.TestCase):
                 win.stats_page._render()
                 self.assertEqual(win.stats_page.card1_title.text(), "流量最高应用")
                 self.assertEqual(win.stats_page.app_table.item(0, 0).text(), "Chrome")
-                win.stats_page.mode_seg.set_value("sources")
+                win.stats_page.mode_seg._buttons["sources"].click()
                 # Per-service background check switches and follow hint in SettingsPage.
                 self.assertEqual(set(win.settings_page.check_switches), {"gemini", "claude", "openai"})
                 storage.set_preference("check_gemini", False)
