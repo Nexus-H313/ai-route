@@ -524,10 +524,22 @@ class QtGuiSmokeTest(unittest.TestCase):
                 self.assertEqual(len(win.home_page.plots["gemini"].points), 3)
                 # Ensure no table uses ResizeToContents (causes O(N^2) UI freezes on 500 rows).
                 from PySide6.QtWidgets import QHeaderView
-                for table in (win.service_page.table, win.connections_page.table, win.stats_page.table):
+                for table in (win.service_page.table, win.connections_page.table,
+                              win.stats_page.table, win.stats_page.app_table):
                     hdr = table.horizontalHeader()
                     for col in range(table.columnCount()):
                         self.assertNotEqual(hdr.sectionResizeMode(col), QHeaderView.ResizeMode.ResizeToContents)
+                # Switch StatsPage to per-app traffic tab and render rows cleanly.
+                win.stats_page.mode_seg.set_value("apps")
+                win.stats_page._app_rows = [
+                    {"app": "Chrome", "connections": 12, "upload": 1024, "download": 9216, "bytes": 10240, "share": 0.75},
+                    {"app": "Antigravity", "connections": 4, "upload": 2048, "download": 1365, "bytes": 3413, "share": 0.25},
+                ]
+                win.stats_page._app_began = now
+                win.stats_page._render()
+                self.assertEqual(win.stats_page.card1_title.text(), "流量最高应用")
+                self.assertEqual(win.stats_page.app_table.item(0, 0).text(), "Chrome")
+                win.stats_page.mode_seg.set_value("sources")
                 # Per-service background check switches and follow hint in SettingsPage.
                 self.assertEqual(set(win.settings_page.check_switches), {"gemini", "claude", "openai"})
                 storage.set_preference("check_gemini", False)

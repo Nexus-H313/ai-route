@@ -276,7 +276,8 @@ def run(stop=None):
                     recorder = subscription_stats.Recorder()
                 recorder.sync_tests(catalog, time.time())
                 if online and catalog.labels:
-                    recorder.observe(connections, catalog, now)
+                    app_lookup = {key: row.get("app", "") for key, row in history.rows.items()}
+                    recorder.observe(connections, catalog, now, app_lookup=app_lookup)
             except (OSError, sqlite3.Error, ValueError) as exc:
                 if recorder is not None:
                     recorder.close()

@@ -104,3 +104,50 @@ class SubscriptionStatsTest(unittest.TestCase):
         week = self.rows(7, now=start+2)["one"]
         self.assertEqual((one["connections"],one["bytes"]), (0,100))
         self.assertEqual((week["connections"],week["bytes"]), (1,200))
+
+    def test_app_usage_ranking_attribution_upgrade_scope_and_retention(self):
+        # Seed baseline began timestamp.
+        self.store.observe([], self.cat, self.now - 10)
+        c1 = self.conn("c1", ["node", "AI-ROUTE", "AI-ROUTE-WEB"], 100, 900, self.now)
+        c2 = self.conn("c2", ["node", "AI-ROUTE"], 300, 700, self.now)
+        c3 = self.conn("c3", ["DIRECT"], 50, 5000, self.now)
+        # c1 starts unattributed, then resolves to Chrome on the next tick.
+        self.store.observe([c1, c2, c3], self.cat, self.now,
+                           app_lookup={(c1["id"], c1["start"]): "未识别",
+                                       (c2["id"], c2["start"]): "Antigravity"})
+        c1.update(upload=200, download=3900)
+        c2.update(upload=500, download=1000)
+        self.store.observe([c1, c2], self.cat, self.now + 2,
+                           app_lookup={(c1["id"], c1["start"]): "Chrome",
+                                       (c2["id"], c2["start"]): "Antigravity"})
+        # Restart recorder to verify active_apps survives restart.
+        self.store.close()
+        self.store = stats.Recorder()
+        c1.update(upload=300, download=4900)
+        self.store.observe([c1], self.cat, self.now + 4,
+                           app_lookup={(c1["id"], c1["start"]): "未识别"})
+        self.store.observe([], self.cat, self.now + 6)
+
+        rows, began = stats.app_report(7, "", self.now + 6)
+        self.assertIsNotNone(began)
+        by_app = {r["app"]: r for r in rows}
+        self.assertEqual(set(by_app), {"未识别", "Chrome", "Antigravity"})
+        # Chrome got tick 2 (+100 up, +3000 down) + tick 3 (+100 up, +1000 down) = 200 up, 4000 down
+        self.assertEqual((by_app["Chrome"]["upload"], by_app["Chrome"]["download"], by_app["Chrome"]["bytes"]),
+                         (200, 4000, 4200))
+        # Antigravity got tick 1 (300 up, 700 down) + tick 2 (+200 up, +300 down) = 500 up, 1000 down
+        self.assertEqual((by_app["Antigravity"]["upload"], by_app["Antigravity"]["download"], by_app["Antigravity"]["connections"]),
+                         (500, 1000, 1))
+        self.assertAlmostEqual(sum(r["share"] for r in rows), 1.0)
+
+        # Scope filtering: gemini vs ordinary
+        gem_rows, _ = stats.app_report(7, "gemini", self.now + 6)
+        self.assertEqual([r["app"] for r in gem_rows], ["Antigravity"])
+        ord_rows, _ = stats.app_report(7, "ordinary", self.now + 6)
+        self.assertEqual({r["app"] for r in ord_rows}, {"未识别", "Chrome"})
+
+        # 30-day retention prunes app_usage as well.
+        later = self.now + 31 * 86400
+        self.store.sync_tests(self.cat, later)
+        pruned, _ = stats.app_report(30, "", later)
+        self.assertEqual(pruned, [])

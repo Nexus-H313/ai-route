@@ -1517,13 +1517,23 @@ class StatsPage(QWidget):
         self._busy = False
         self._loaded_key = None
         self._next_read = 0.0
+        self._mode = "sources"
         self._rows = []
         self._began = None
+        self._app_rows = []
+        self._app_began = None
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
 
-        root.addWidget(make_label("订阅统计", "pageTitle"))
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(make_label("订阅统计", "pageTitle"))
+        head.addStretch()
+        self.mode_seg = SegmentedControl([("sources", "按订阅"), ("apps", "按应用")], style="outline")
+        self.mode_seg.changed.connect(self._set_mode)
+        head.addWidget(self.mode_seg)
+        root.addLayout(head)
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
@@ -1544,9 +1554,24 @@ class StatsPage(QWidget):
             self.order_combo.addItem(title, key)
         self.order_combo.currentIndexChanged.connect(self._render)
 
+        self.app_svc_combo = FerryComboBox()
+        self.app_svc_combo.addItem("全部流量", "all")
+        for key, title in subscription_stats.APP_SCOPES.items():
+            self.app_svc_combo.addItem(title, key)
+        self.app_svc_combo.currentIndexChanged.connect(lambda: self.refresh(force=True))
+        self.app_svc_combo.setVisible(False)
+
+        self.app_order_combo = FerryComboBox()
+        for key, title in (("bytes", "按总流量"), ("download", "按下载"), ("upload", "按上传"), ("connections", "按连接数")):
+            self.app_order_combo.addItem(title, key)
+        self.app_order_combo.currentIndexChanged.connect(self._render)
+        self.app_order_combo.setVisible(False)
+
         bar.addWidget(self.days_combo)
         bar.addWidget(self.svc_combo)
         bar.addWidget(self.order_combo)
+        bar.addWidget(self.app_svc_combo)
+        bar.addWidget(self.app_order_combo)
         bar.addStretch()
         root.addLayout(bar)
 
@@ -1554,19 +1579,22 @@ class StatsPage(QWidget):
         summaries = QHBoxLayout()
         summaries.setSpacing(12)
         c1, l1 = make_card((16, 14, 16, 14), 8, role="panelPad")
-        l1.addWidget(make_label("检测成功率领先", "kicker", wrap=False))
+        self.card1_title = make_label("检测成功率领先", "kicker", wrap=False)
+        l1.addWidget(self.card1_title)
         self.stable_lbl = ElidedLabel("等待可比较的样本", "sectionTitle")
         l1.addWidget(self.stable_lbl)
         summaries.addWidget(c1, 1)
 
         c2, l2 = make_card((16, 14, 16, 14), 8, role="panelPad")
-        l2.addWidget(make_label("连接数最多", "kicker", wrap=False))
+        self.card2_title = make_label("连接数最多", "kicker", wrap=False)
+        l2.addWidget(self.card2_title)
         self.used_lbl = ElidedLabel("本期暂无新连接", "sectionTitle")
         l2.addWidget(self.used_lbl)
         summaries.addWidget(c2, 1)
         root.addLayout(summaries)
 
         table_card, table_lay = make_card((0, 0, 0, 0), 0, role="card")
+        self.table_stack = QStackedWidget()
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(["订阅", "双端成功率", "检测轮数", "检测节点", "检测天数", "连接数", "代理流量"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1582,34 +1610,79 @@ class StatsPage(QWidget):
         for col, width in ((1, 96), (2, 82), (3, 82), (4, 82), (5, 76), (6, 98)):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(col, width)
-        table_lay.addWidget(self.table, 1)
+        self.table_stack.addWidget(self.table)
+
+        self.app_table = QTableWidget(0, 6)
+        self.app_table.setHorizontalHeaderLabels(["应用", "总流量", "占比", "下载", "上传", "连接数"])
+        self.app_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.app_table.setShowGrid(False)
+        self.app_table.setWordWrap(False)
+        self.app_table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.app_table.verticalHeader().setVisible(False)
+        self.app_table.verticalHeader().setDefaultSectionSize(34)
+        app_hdr = self.app_table.horizontalHeader()
+        app_hdr.setHighlightSections(False)
+        app_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        app_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((1, 108), (2, 76), (3, 104), (4, 98), (5, 80)):
+            app_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.app_table.setColumnWidth(col, width)
+        self.table_stack.addWidget(self.app_table)
+        self.table_stack.setCurrentWidget(self.table)
+        table_lay.addWidget(self.table_stack, 1)
         root.addWidget(table_card, 1)
 
         self.summary_lbl = make_label("", "kicker")
         root.addWidget(self.summary_lbl)
 
+    def _set_mode(self, mode):
+        if mode not in ("sources", "apps") or mode == self._mode:
+            return
+        self._mode = mode
+        is_apps = mode == "apps"
+        self.svc_combo.setVisible(not is_apps)
+        self.order_combo.setVisible(not is_apps)
+        self.app_svc_combo.setVisible(is_apps)
+        self.app_order_combo.setVisible(is_apps)
+        self.table_stack.setCurrentWidget(self.app_table if is_apps else self.table)
+        self._loaded_key = None
+        self.refresh(force=True)
+
     def apply_theme(self, mode):
-        for combo in (self.days_combo, self.svc_combo, self.order_combo):
+        for combo in (self.days_combo, self.svc_combo, self.order_combo, self.app_svc_combo, self.app_order_combo):
             combo.set_theme_mode(mode)
 
     def refresh(self, force=False):
         if not subscription.enabled():
             self._rows, self._began = [], None
+            self._app_rows, self._app_began = [], None
             self.table.setRowCount(0)
-            self.stable_lbl.setText("等待可比较的样本")
-            self.used_lbl.setText("本期暂无新连接")
+            self.app_table.setRowCount(0)
+            if self._mode == "apps":
+                self.card1_title.setText("流量最高应用")
+                self.card2_title.setText("本期代理总流量")
+                self.stable_lbl.setText("本期暂无流量记录")
+                self.used_lbl.setText("0 B")
+            else:
+                self.card1_title.setText("检测成功率领先")
+                self.card2_title.setText("连接数最多")
+                self.stable_lbl.setText("等待可比较的样本")
+                self.used_lbl.setText("本期暂无新连接")
             self.summary_lbl.setText("请先在「订阅管理」添加订阅。")
             return
 
+        mode = self._mode
         days = self.days_combo.currentData() or 7
-        service = self.svc_combo.currentData() or "all"
+        service = (self.app_svc_combo.currentData() if mode == "apps" else self.svc_combo.currentData()) or "all"
         scope = "" if service == "all" else service
-        key = (days, scope)
+        key = (mode, days, scope)
         if self._busy or (not force and key == self._loaded_key and time.monotonic() < self._next_read):
             return
         self._busy = True
 
         def read():
+            if mode == "apps":
+                return subscription_stats.app_report(days, scope, time.time())
             return subscription_stats.report(days, scope, time.time())
 
         def done(ok, value):
@@ -1620,12 +1693,20 @@ class StatsPage(QWidget):
                 return
             self._loaded_key = key
             self._next_read = time.monotonic() + 5
-            self._rows, self._began = value
+            if mode == "apps":
+                self._app_rows, self._app_began = value
+            else:
+                self._rows, self._began = value
             self._render()
 
         self.owner.bridge.run(read, done)
 
     def _render(self):
+        if self._mode == "apps":
+            self._render_apps()
+            return
+        self.card1_title.setText("检测成功率领先")
+        self.card2_title.setText("连接数最多")
         rows = list(self._rows)
         began = self._began
         order = self.order_combo.currentData() or "rate"
@@ -1670,6 +1751,53 @@ class StatsPage(QWidget):
                     self.table.setItem(i, col, item)
         finally:
             self.table.setUpdatesEnabled(True)
+
+    def _render_apps(self):
+        self.card1_title.setText("流量最高应用")
+        self.card2_title.setText("本期代理总流量")
+        rows = list(self._app_rows)
+        began = self._app_began
+        order = self.app_order_combo.currentData() or "bytes"
+
+        total_bytes = sum(r["bytes"] for r in rows)
+        total_down = sum(r["download"] for r in rows)
+        total_up = sum(r["upload"] for r in rows)
+        by_bytes = sorted((r for r in rows if r["bytes"] > 0), key=lambda r: (-r["bytes"], r["app"]))
+        if by_bytes:
+            top = by_bytes[0]
+            top_text = f"{top['app']} · {format_bytes(top['bytes'])} ({top['share']:.1%})"
+        else:
+            top_text = "本期暂无流量记录"
+        self.stable_lbl.setText(top_text)
+        self.stable_lbl.setToolTip(top_text)
+        total_text = (f"{format_bytes(total_bytes)} · ↓ {format_bytes(total_down)} ↑ {format_bytes(total_up)}"
+                      if total_bytes > 0 else "0 B")
+        self.used_lbl.setText(total_text)
+        self.used_lbl.setToolTip(total_text)
+
+        rows.sort(key=lambda r: (-r[order], -r["bytes"], r["app"]))
+        self.summary_lbl.setText(f"应用流量统计始于 {clock(began)}" if began else "等待本地代理开始记录用量。")
+        self.app_table.setUpdatesEnabled(False)
+        try:
+            self.app_table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                share = f"{row['share']:.1%}" if total_bytes > 0 else "0.0%"
+                vals = (
+                    row["app"],
+                    format_bytes(row["bytes"]),
+                    share,
+                    format_bytes(row["download"]),
+                    format_bytes(row["upload"]),
+                    str(row["connections"]),
+                )
+                for col, text in enumerate(vals):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if col >= 1:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    self.app_table.setItem(i, col, item)
+        finally:
+            self.app_table.setUpdatesEnabled(True)
 
 
 class SettingsPage(QWidget):

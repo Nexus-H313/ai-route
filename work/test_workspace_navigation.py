@@ -197,6 +197,22 @@ class WorkspaceNavigation(unittest.TestCase):
             view.service.set_active_id("openai")
             drain()
             self.assertEqual(load.call_args.args[:2], (30, "openai"))
+
+            app_sample = [
+                dict(app="Chrome", connections=20, upload=1024, download=9 * 1024, bytes=10 * 1024, share=0.8),
+                dict(app="Antigravity", connections=5, upload=2048, download=512, bytes=2560, share=0.2),
+            ]
+            with patch.object(stats, "app_report", return_value=(app_sample, int(time.time()))) as app_load:
+                view.mode_tabs["apps"].set_active(True)
+                drain()
+                self.assertEqual(view.card1_title.get_text(), "流量最高应用")
+                self.assertIn("Chrome", view.stable.get_text())
+                self.assertEqual(view.app_store[0][0], "Chrome")
+                view.app_order.set_active_id("upload")
+                self.assertEqual(view.app_store[0][0], "Antigravity")
+                view.app_service.set_active_id("ordinary")
+                drain()
+                self.assertEqual(app_load.call_args.args[:2], (30, "ordinary"))
         self.start.assert_not_called()
 
     def test_recent_connections_use_local_history_and_filter_by_application(self):
