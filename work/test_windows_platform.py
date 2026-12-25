@@ -496,9 +496,13 @@ class QtGuiSmokeTest(unittest.TestCase):
                 win.sources_page.stamp = object()
                 win.sources_page.refresh()
                 self.assertIn("已手动暂停 1 份", win.sources_page.summary_lbl.text())
-                self.assertFalse(win.sources_page._row_switches["主订阅"].isEnabled())
+                self.assertTrue(win.sources_page._row_switches["主订阅"].isEnabled())
+                self.assertTrue(win.sources_page._row_switches["主订阅"].isChecked())
                 self.assertTrue(win.sources_page._row_switches["备用订阅"].isEnabled())
                 self.assertFalse(win.sources_page._row_switches["备用订阅"].isChecked())
+                win.sources_page._row_switches["主订阅"].setChecked(False)
+                self.assertTrue(win.sources_page._row_switches["主订阅"].isChecked())
+                self.assertIn("至少需要保留一份", win.sources_page.feedback.text())
             finally:
                 win.timer.stop()
                 if win.tray is not None:

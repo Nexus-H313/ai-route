@@ -627,10 +627,16 @@ class WorkspaceNavigation(unittest.TestCase):
             release.set()
             drain()
         self.apply.assert_called_once_with("disable", None, "备用")
+        self.apply.reset_mock()
         view.set_sources([("工作", "28 条线路", {}, True), ("备用", "5 条线路", {}, False)])
         self.assertIn("已手动暂停 1 份", view.summary.get_text())
-        self.assertFalse(view.row_toggles["工作"].is_sensitive())
+        # Sole enabled source keeps bright enabled state, and attempting to disable it bounces back with hint.
+        self.assertTrue(view.row_toggles["工作"].is_sensitive())
         self.assertTrue(view.row_toggles["备用"].is_sensitive())
+        view.row_toggles["工作"].set_active(False)
+        self.assertTrue(view.row_toggles["工作"].get_active())
+        self.assertIn("至少需要保留一份", view.feedback.get_text())
+        self.apply.assert_not_called()
 
     def test_file_qr_and_camera_entries(self):
         view = self.w.management

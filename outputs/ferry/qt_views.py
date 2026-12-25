@@ -1033,6 +1033,16 @@ class SourcesPage(QWidget):
     def _toggle_source(self, label, enabled):
         if self.syncing or self.busy or label in self._toggling:
             return
+        if not enabled and not any(sw.isChecked() for lbl, sw in self._row_switches.items() if lbl != label):
+            sw = self._row_switches.get(label)
+            if sw is not None:
+                self.syncing = True
+                try:
+                    sw.setChecked(True)
+                finally:
+                    self.syncing = False
+            self.feedback.setText("至少需要保留一份参与选线的订阅；如需暂停代理请点击右上角「停止代理」。")
+            return
         self._toggling.add(label)
         self._sync_controls()
         self.feedback.setText("正在启用订阅参与选线…" if enabled else "正在暂停订阅参与选线…")
@@ -1091,16 +1101,10 @@ class SourcesPage(QWidget):
         for btn in (self.add_file_btn, self.add_qr_btn):
             btn.setEnabled(idle)
         self.refresh_all_btn.setEnabled(idle and bool(self._row_switches))
-        enabled_count = sum(1 for sw in self._row_switches.values() if sw.isChecked())
         for lbl, sw in self._row_switches.items():
             row_busy = self.busy or lbl in self._toggling
-            sole_enabled = sw.isChecked() and enabled_count <= 1
-            sw.setEnabled(not row_busy and not sole_enabled)
-            sw.setToolTip(
-                "至少需要保留一份参与选线的订阅"
-                if sole_enabled
-                else "参与选线：关闭后保留订阅记录，但不参与测速与自动选线"
-            )
+            sw.setEnabled(not row_busy)
+            sw.setToolTip("参与选线：关闭后保留订阅记录，但不参与测速与自动选线")
             for btn in self._row_buttons.get(lbl, ()):
                 btn.setEnabled(not row_busy)
 
@@ -1152,7 +1156,6 @@ class SourcesPage(QWidget):
             self.list_container.addWidget(make_label("暂无订阅", "muted"))
             return
 
-        enabled_count = sum(1 for src in sources if subscription.source_enabled(src))
         theme_mode = getattr(self.owner, "theme_mode", "system")
         self.syncing = True
         try:
@@ -1189,7 +1192,6 @@ class SourcesPage(QWidget):
                 r_lay.addLayout(col, 1)
 
                 is_enabled = subscription.source_enabled(src)
-                sole_enabled = is_enabled and enabled_count <= 1
                 toggle_wrap = QWidget()
                 t_lay = QHBoxLayout(toggle_wrap)
                 t_lay.setContentsMargins(0, 0, 4, 0)
@@ -1198,12 +1200,8 @@ class SourcesPage(QWidget):
                 sw = ToggleSwitch()
                 sw.set_theme_mode(theme_mode)
                 sw.setChecked(is_enabled)
-                sw.setEnabled(not self.busy and not sole_enabled)
-                sw.setToolTip(
-                    "至少需要保留一份参与选线的订阅"
-                    if sole_enabled
-                    else "参与选线：关闭后保留订阅记录，但不参与测速与自动选线"
-                )
+                sw.setEnabled(not self.busy)
+                sw.setToolTip("参与选线：关闭后保留订阅记录，但不参与测速与自动选线")
                 sw.toggled.connect(lambda checked, lbl=src["label"]: self._toggle_source(lbl, checked))
                 t_lay.addWidget(sw)
                 self._row_switches[src["label"]] = sw

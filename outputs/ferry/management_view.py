@@ -234,6 +234,7 @@ class ManagementView:
         self.toggling = set()
         self.row_actions = {}
         self.row_toggles = {}
+        self.row_enabled = {}
         self._syncing_sources = False
         self._client_issues_sig = None
         self.sources_page, body = page("订阅管理")
@@ -474,7 +475,6 @@ class ManagementView:
         self.update.set_label("更新中…" if None in self.refreshing else "更新全部")
         for w in (self.file_button, self.image_button, self.camera_button, self.from_clash):
             w.set_sensitive(not self.busy)
-        enabled_count = sum(1 for sw in self.row_toggles.values() if sw.get_active())
         for name, (refresh, remove) in self.row_actions.items():
             pending_refresh = None in self.refreshing or name in self.refreshing
             pending_toggle = name in self.toggling
@@ -484,13 +484,8 @@ class ManagementView:
             remove.set_sensitive(not self.busy and not pending)
             toggle = self.row_toggles.get(name)
             if toggle is not None:
-                sole_enabled = toggle.get_active() and enabled_count <= 1
-                toggle.set_sensitive(not self.busy and not pending and not sole_enabled)
-                toggle.set_tooltip_text(
-                    "至少需要保留一份参与选线的订阅"
-                    if sole_enabled
-                    else "参与选线：关闭后保留订阅记录，但不参与测速与自动选线"
-                )
+                toggle.set_sensitive(not self.busy and not pending)
+                toggle.set_tooltip_text("参与选线：关闭后保留订阅记录，但不参与测速与自动选线")
 
     def submit(self, *_):
         if self.add.get_sensitive():
@@ -509,6 +504,7 @@ class ManagementView:
         self.summary.set_text(summary)
         self.row_actions.clear()
         self.row_toggles.clear()
+        self.row_enabled.clear()
         for child in self.rows.get_children():
             child.destroy()
         self._syncing_sources = True
@@ -547,6 +543,7 @@ class ManagementView:
                 remove = button("移除", lambda _, n=name: self.remove_source(n))
                 self.row_actions[name] = (refresh, remove)
                 self.row_toggles[name] = toggle
+                self.row_enabled[name] = active
                 row.pack_start(toggle_box, False, False, 0)
                 row.pack_start(refresh, False, False, 0)
                 row.pack_start(remove, False, False, 0)
@@ -561,6 +558,20 @@ class ManagementView:
     def _toggle_source(self, name, enabled):
         if self._syncing_sources or self.busy:
             return
+        if self.row_enabled.get(name) == bool(enabled):
+            return
+        if not enabled and not any(v for n, v in self.row_enabled.items() if n != name):
+            toggle = self.row_toggles.get(name)
+            if toggle is not None:
+                self._syncing_sources = True
+                try:
+                    toggle.set_active(True)
+                    toggle.set_state(True)
+                finally:
+                    self._syncing_sources = False
+            self.feedback.set_text("至少需要保留一份参与选线的订阅；如需暂停代理请点击右上角「停止代理」。")
+            return
+        self.row_enabled[name] = bool(enabled)
         self.change_source("enable" if enabled else "disable", None, name)
 
     def set_core_nodes(self, nodes):
