@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -258,6 +259,29 @@ def check_for_update(current=None, record=True):
     }
 
 
+def cleanup_old_update_dirs(keep_dir=None, base_dir=None):
+    """Remove stale ferry-update-* temp directories from earlier updates, keeping keep_dir."""
+    root = Path(base_dir) if base_dir else Path(tempfile.gettempdir())
+    keep = Path(keep_dir).resolve() if keep_dir else None
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith("ferry-update-"):
+            continue
+        try:
+            if keep is not None and entry.resolve() == keep:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def download_and_verify(info, on_progress=None, cancel_event=None, dest_dir=None):
     """Download the Windows Setup EXE and verify its SHA-256 against SHA256SUMS.txt."""
     setup_url = info.get("setup_url") or ""
@@ -276,6 +300,8 @@ def download_and_verify(info, on_progress=None, cancel_event=None, dest_dir=None
 
     tag = re.sub(r"[^0-9A-Za-z._-]+", "_", str(info.get("tag") or info.get("latest") or "latest"))
     out_dir = Path(dest_dir) if dest_dir else (Path(tempfile.gettempdir()) / f"ferry-update-{tag}")
+    if dest_dir is None:
+        cleanup_old_update_dirs(keep_dir=out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     part_path = out_dir / f"{SETUP_ASSET}.part"
     final_path = out_dir / SETUP_ASSET

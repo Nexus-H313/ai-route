@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "outputs/ferry"))
-from ranking import assess, decide
+from ranking import assess, decide, format_multiplier, is_high_cost, node_multiplier
 
 
 NOW = 1_780_000_000.0
@@ -178,6 +178,91 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(assess({"b":partial+bad}, ["b"], NOW)["b"].samples, 0)
         self.assertEqual(assess({"b":a+a}, ["b"], NOW)["b"].samples, 3)
         self.assertEqual(assess({"b":rows([(.6,.2)]*20)}, ["b"], NOW)["b"].samples, 12)
+
+    def test_node_multiplier_parsing_and_false_positives(self):
+        cases = {
+            "🇭🇰 香港[CF优选]x0.1": 0.1,
+            "🇺🇸 美国[C阿里专线]": 1.0,
+            "🇨🇳 台湾05[C专线]x2.0": 2.0,
+            "【特朗普】🇯🇵 日本01[C专线]x1.8": 1.8,
+            "日本 1.5倍": 1.5,
+            "香港 倍率:2.5": 2.5,
+            "新加坡 流量倍率：3": 3.0,
+            "节点 0倍": 0.0,
+            "日本 [2x]": 2.0,
+            "美国 (0.5x)": 0.5,
+            "新加坡 ×2": 2.0,
+            "新加坡 2×": 2.0,
+            "香港 x86": 1.0,
+            "香港 x64": 1.0,
+            "节点 0x2": 1.0,
+            "视频 1080x720": 1.0,
+            "节点 v2x": 1.0,
+            "HK-2x2": 1.0,
+            "JMS-1522029@c75s1.portablesubmarines.com:23019": 1.0,
+            "Linux x86 专线 x2": 2.0,
+        }
+        for name, expected in cases.items():
+            self.assertEqual(node_multiplier(name), expected, name)
+        self.assertTrue(is_high_cost("🇨🇳 台湾05[C专线]x2.0"))
+        self.assertFalse(is_high_cost("🇭🇰 香港[CF优选]x0.1"))
+        self.assertFalse(is_high_cost("🇺🇸 美国[C阿里专线]"))
+        self.assertEqual(format_multiplier(2.0), "2x")
+        self.assertEqual(format_multiplier(1.8), "1.8x")
+        self.assertEqual(format_multiplier(0.1), "0.1x")
+        self.assertEqual(format_multiplier(0.0), "0x")
+
+    def test_cost_mode_prefer_low_and_low_only_decisions(self):
+        low = "🇺🇸 美国[C阿里专线]"
+        cheap = "🇭🇰 香港[CF优选]x0.1"
+        mid_high = "🇯🇵 日本01[C专线]x1.5"
+        high = "🇨🇳 台湾05[C专线]x2.0"
+
+        # 1) Healthy fast <= 1x never upgrades to > 1x just for speed in prefer_low / low_only,
+        #    while balanced keeps legacy speed-first switching.
+        history = {low: rows([(1.4, 1.2)] * 3), high: rows([(0.3, 0.2)] * 3)}
+        self.assertEqual(decide(history, [low, high], low, NOW, cost_mode="balanced").target, high)
+        self.assertIsNone(decide(history, [low, high], low, NOW, cost_mode="prefer_low").target)
+        self.assertIsNone(decide(history, [low, high], low, NOW, cost_mode="low_only").target)
+
+        # 2) Currently on > 1x proactively downgrades back to ready fast <= 1x (even in dwell / stable_primary),
+        #    while still respecting manual_until hold.
+        downgrade = decide(
+            history, [low, high], high, NOW,
+            last_switch=NOW - 120, stable_primary=True, cost_mode="prefer_low",
+        )
+        self.assertEqual(downgrade.target, low)
+        self.assertIn("低倍率", downgrade.reason)
+        self.assertIsNone(
+            decide(history, [low, high], high, NOW, manual_until=NOW + 600, cost_mode="prefer_low").target
+        )
+        self.assertIsNone(
+            decide(history, [low, high], high, NOW, cost_mode="balanced").target
+        )
+
+        # 3) During outage: prefer <= 1x over faster > 1x; fall back to lowest-multiplier > 1x if no <= 1x works.
+        outage_hist = {
+            low: rows([(1.0, 0.8), (None, 0.8), (0.8, None)]),
+            cheap: rows([(1.2, 1.0)] * 3),
+            mid_high: rows([(0.5, 0.4)] * 3),
+            high: rows([(0.2, 0.2)] * 3),
+        }
+        self.assertEqual(
+            decide(outage_hist, [low, cheap, mid_high, high], low, NOW, cost_mode="prefer_low").target,
+            cheap,
+        )
+        fallback = decide(outage_hist, [low, mid_high, high], low, NOW, cost_mode="low_only")
+        self.assertEqual(fallback.target, mid_high)
+        self.assertIn("1.5x", fallback.reason)
+
+        # 4) Slow base (P90 > 2.5s): prefer_low can fall back to > 1x when no fast <= 1x exists; low_only stays.
+        slow_hist = {low: rows([(3.2, 2.9)] * 3), high: rows([(0.4, 0.3)] * 3)}
+        self.assertEqual(decide(slow_hist, [low, high], low, NOW, cost_mode="prefer_low").target, high)
+        self.assertIsNone(decide(slow_hist, [low, high], low, NOW, cost_mode="low_only").target)
+
+        # 5) Between 0.1x and 1.0x (both <= 1.0x): normal speed ranking governs.
+        both_low = {cheap: rows([(2.0, 1.8)] * 3), low: rows([(0.4, 0.3)] * 3)}
+        self.assertEqual(decide(both_low, [cheap, low], cheap, NOW, cost_mode="prefer_low").target, low)
 
 
 if __name__ == "__main__":

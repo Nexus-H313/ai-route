@@ -1012,10 +1012,17 @@ class RouteWindow(WindowActionsMixin, Gtk.ApplicationWindow):
                 status = "备线 · " + status
             if "country" in row:
                 status += " · " + (row["country"] or "地区未知")
+            mult = row.get("multiplier")
+            if mult is None:
+                mult = route_tool.ranking.node_multiplier(row["name"])
+            if mult != 1.0:
+                status += " · " + route_tool.ranking.format_multiplier(mult)
             rate = row.get("rate")
             pair = slot_values(row)
             g, a = pair if pair is not None else (None, None)
             desc = error_text(row["error"]) if row.get("error") else status
+            if row.get("error") and mult != 1.0:
+                desc += " · 倍率 " + route_tool.ranking.format_multiplier(mult)
             if row.get("source"):
                 desc = f"订阅「{row['source']}」 · " + desc
             if row.get("retrans") is not None:

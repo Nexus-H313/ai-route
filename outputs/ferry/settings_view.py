@@ -99,6 +99,12 @@ class SettingsView:
         switch = group(left, "主备切换")
         self.toggle(switch, "故障时自动切换内核", "auto_core", "独立代理反复连接失败时，在后台验证备用内核。检测到正在传输的连接会延后接管。")
         self.toggle(switch, "自动优选", "auto_select", "允许在实测达到换线条件后切换节点。")
+        self.choice(switch, "倍率偏好", "cost_mode",
+                    [("prefer_low", "优先低倍率（≤ 1x）"),
+                     ("balanced", "不限制（速度优先）"),
+                     ("low_only", "尽量避免高倍率（仅应急）")],
+                    "自动识别节点名中的流量倍率（如 x0.1、1.5倍、x2.0，未标注按 1x 计）。优先低倍率模式在 ≤ 1x 线路健康且较快时不会为提速切向高倍率，并会从高倍率自动回切；仅在故障或慢速时用高倍率兜底。",
+                    cast=str)
         self.choice(switch, "手动选线保护", "manual_seconds",
                     [(900,"15 分钟"),(1800,"30 分钟"),(3600,"1 小时")],
                     "应用于下次手动选线或识别到外部改选时；已开始的保护期按原到期时间结束。")
@@ -158,12 +164,12 @@ class SettingsView:
         self.controls[key] = switch
         return setting_row(box, title, switch, tip)
 
-    def choice(self, box, title, key, items, tip):
+    def choice(self, box, title, key, items, tip, cast=int):
         combo = Gtk.ComboBoxText(valign=Gtk.Align.CENTER)
         for value, name in items:
             combo.append(str(value), name)
         combo.get_accessible().set_name(title)
-        combo.connect("changed", lambda w: self.edit(key, int(w.get_active_id())) if w.get_active_id() else None)
+        combo.connect("changed", lambda w: self.edit(key, cast(w.get_active_id())) if w.get_active_id() else None)
         self.controls[key] = combo
         return setting_row(box, title, combo, tip)
 
@@ -269,6 +275,7 @@ class SettingsView:
         rules = [
             ("线路达标", "最近连续三轮双端成功，近期成功率至少为 80%，两个入口的 P90 耗时均不超过 5 秒，且入口没有连续高重传。"),
             ("主线与备线", "每个 AI 服务按自己的主线出口地区优先复核备线。主线连续两轮失败、连续高重传，或同地区有持续明显更快（综合评分改善至少 20% 且 0.20 秒）的达标线路时自动切换。"),
+            ("流量倍率偏好", "自动从节点名解析流量倍率（如 x0.1、1.5倍、x2.0，未标注按 1x 计）。默认「优先低倍率」在 ≤ 1x 线路健康且 P90 ≤ 2.5 秒时不会为提速切向高倍率，且会从高倍率自动回切到低倍率，但保留高倍率作为断线或慢速兜底。"),
             ("故障与慢速接管", "当前线路断线、不达标或 P90 超过 2.5 秒时，也会跨地区切换到更快的可用线路。手动选线仅在表现良好时保留；需要完全锁死节点时可关闭「自动优选」。"),
         ]
         sections = []

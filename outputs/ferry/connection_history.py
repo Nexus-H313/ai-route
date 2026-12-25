@@ -29,15 +29,18 @@ COMPAT_PORT = 7890
 UNKNOWN = ("未识别", "unknown")
 RELAY = ("旧端口转发", "unknown")
 PROC = re.compile(r'\("([^"]+)",pid=(\d+),')
+_DELETED_SUFFIX = re.compile(r"\s+\(deleted\)$", re.IGNORECASE)
 
 
 def app_name(path, fallback=""):
     if platform_ops.IS_WINDOWS:
         return platform_ops.win_app_name(path or fallback)
-    name = os.path.basename(path or fallback)
+    clean_path = _DELETED_SUFFIX.sub("", (path or "").strip())
+    clean_fallback = _DELETED_SUFFIX.sub("", (fallback or "").strip())
+    name = os.path.basename(clean_path or clean_fallback)
     if not name:
         return ""
-    parts = Path(path).parts
+    parts = Path(clean_path).parts if clean_path else ()
     if any(p.lower() == "antigravity" or p.lower().startswith("antigravity-") for p in parts):
         return "Antigravity"
     return {"codex": "Codex", "chrome": "Chrome", "firefox": "Firefox",

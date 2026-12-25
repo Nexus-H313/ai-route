@@ -27,6 +27,7 @@ PREFERENCE_CHOICES = {
     "review_seconds": (60, 120, 300),
     "full_seconds": (3600, 1800, 7200),
     "manual_seconds": (3600, 1800, 900),
+    "cost_mode": ("prefer_low", "balanced", "low_only"),
     "theme": ("system", "light", "dark"),
 }
 

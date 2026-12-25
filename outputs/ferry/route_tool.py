@@ -271,11 +271,16 @@ def blocked_region_nodes(countries, blocked, *, min_nodes=2):
     return {n for n, code in countries.items() if code in denied} if denied else set()
 
 
-def standby_for(stats, diversity, current, same_region=(), avoid_region=()):
+def standby_for(stats, diversity, current, same_region=(), avoid_region=(), cost_mode="balanced"):
     options = [n for n, metric in stats.items() if n != current and metric.ready and n in diversity]
-    return min(options, key=lambda n: (n in avoid_region, n not in same_region, diversity[n],
+    cost_aware = cost_mode in ("prefer_low", "low_only")
+    return min(options, key=lambda n: (n in avoid_region,
+                                       cost_aware and ranking.is_high_cost(n),
+                                       ranking.node_multiplier(n) if (cost_aware and ranking.is_high_cost(n)) else 0.0,
+                                       n not in same_region, diversity[n],
                                        stats[n].transport_level != "low",
-                                       -stats[n].success_rate, stats[n].score, n), default=None)
+                                       -stats[n].success_rate, stats[n].score,
+                                       ranking.node_multiplier(n) if cost_aware else 0.0, n), default=None)
 
 
 def _row_ok(row):
@@ -292,9 +297,11 @@ def _cooling_high_retrans(stat, reviewed_at, now):
             and stat.retrans_ratio >= ranking.HIGH_RETRANS)
 
 
-def shortlist(history, nodes, current, preset="gemini", owners=None, same_region=(), avoid_region=()):
+def shortlist(history, nodes, current, preset="gemini", owners=None, same_region=(), avoid_region=(), cost_mode="balanced"):
     now = max(time.time(), max((rows[-1]["ts"] for rows in history.values() if rows), default=0))
     stats = ranking.assess(history, nodes, now)
+    cost_aware = cost_mode in ("prefer_low", "low_only")
+    high_cost = {n for n in nodes if ranking.is_high_cost(n)} if cost_aware else set()
     last_review = {
         name: max((r["ts"] for r in history.get(name, []) if "transport" in r), default=0)
         for name in nodes if name != current
@@ -308,9 +315,9 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
         rows = history.get(name, [])[-4:]
         good = [r for r in rows if _row_ok(r)]
         if not good:
-            return (name in avoid_region, name in cooling_retrans, 2, False, 0, 0, name)
+            return (name in avoid_region, name in cooling_retrans, name in high_cost, 2, False, 0, 0, name)
         worst = [max(slot_values(r)) for r in good]
-        return (name in avoid_region, name in cooling_retrans, 0 if rows[-1] in good else 1,
+        return (name in avoid_region, name in cooling_retrans, name in high_cost, 0 if rows[-1] in good else 1,
                 stats[name].transport_level == "high",
                 1 - len(good) / len(rows), statistics.median(worst), name)
 
@@ -319,7 +326,11 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
     diversity = relay_preference(nodes, owners, current)
     if (preset != "gemini" and not diversity and not same_region) or len(remaining) <= SHORTLIST:
         active_pool = [n for n in remaining if n not in cooling_retrans] or remaining
-        return selected + sorted(active_pool[:SHORTLIST], key=lambda n: (n in avoid_region, n not in same_region))
+        if high_cost:
+            low_pool = [n for n in active_pool if n not in high_cost]
+            if len(low_pool) >= SHORTLIST:
+                active_pool = low_pool
+        return selected + sorted(active_pool[:SHORTLIST], key=lambda n: (n in avoid_region, n in high_cost, n not in same_region))
 
     # Several subscription labels (and ports) can share a single relay host.
     relays = {n: str(cfg["server"]).lower().rstrip(".") for n, cfg in nodes.items()}
@@ -345,6 +356,8 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
             options = [n for n in options if n not in cooling_retrans] or options
         if avoid_region:
             options = [n for n in options if n not in avoid_region] or options
+        if high_cost:
+            options = [n for n in options if n not in high_cost] or options
         if same_region:
             # Keep one alternative warm in case an entire region fails together.
             prefer_local = slot != SHORTLIST - 1
@@ -352,7 +365,7 @@ def shortlist(history, nodes, current, preset="gemini", owners=None, same_region
         if slot == 0 and diversity:
             # Also warm up an independent candidate that has only a full-scan
             # sample yet. Otherwise proven same-provider nodes can starve it.
-            key = lambda n: (n in cooling_retrans, diversity[n], not stats[n].ready, stats[n].transport_level != "low")
+            key = lambda n: (n in cooling_retrans, n in high_cost, diversity[n], not stats[n].ready, stats[n].transport_level != "low")
             options = [min(options, key=key)]
         elif slot == 0 and reliable:
             options = [n for n in options if n in reliable] or options
@@ -478,6 +491,7 @@ def summarize(state, names, now=None):
                           primary=primary_p90, secondary=secondary_p90,
                           gemini=primary_p90, antigravity=secondary_p90,
                           score=numeric(info.score), ready=info.ready,
+                          multiplier=ranking.node_multiplier(name),
                           retrans=numeric(info.retrans_ratio), transport_samples=info.transport_samples,
                           transport_level=info.transport_level,
                           error=" / ".join(e for e in errors if e)))
@@ -525,7 +539,9 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
     avoid_region = blocked_region_nodes(countries, model_blocked) | country_blocked
     pool = {n:cfg for n,cfg in inventory.nodes.items() if n not in blocked or n == inventory.current}
     prefer_peers = set() if inventory.current in avoid_region else peers
-    candidates = shortlist(state["history"], pool, inventory.current, preset, owners, prefer_peers, avoid_region)
+    cost_mode = preferences()["cost_mode"]
+    candidates = shortlist(state["history"], pool, inventory.current, preset, owners, prefer_peers, avoid_region,
+                           cost_mode=cost_mode)
     if dial_fault and not (peers - {inventory.current}) and isinstance(inventory, subscription.Inventory):
         report = read_json(scoped_file("report", preset))
         standby = report.get("standby")
@@ -569,10 +585,11 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
                 row.update(ready=False, error="region-block")
         if blocked:
             table.sort(key=table_order)
+        cost_mode = preferences()["cost_mode"]
         decision = ranking.decide(state["history"], candidates, active, now, diversity=diversity,
                                   last_switch=state["last_switch"], manual_until=state["manual_until"],
                                   same_region=() if active in avoid_region else peers, failover_only=False,
-                                  blocked=blocked, avoid_region=avoid_region)
+                                  blocked=blocked, avoid_region=avoid_region, cost_mode=cost_mode)
         reason = decision.reason
         switch_error = ""
         if paused() or observe:
@@ -634,7 +651,8 @@ def scan_target(preset, generation, force, observe, fault=False, quick=False, ba
                      for name, cfg in inventory.nodes.items()}
         peers = region_peers(countries, primary)
         view["standby"] = standby_for({n:m for n,m in decision.stats.items() if n not in blocked},
-                                      paths, primary, peers, avoid_region) if primary in inventory.nodes else None
+                                      paths, primary, peers, avoid_region,
+                                      cost_mode=cost_mode) if primary in inventory.nodes else None
         for row in table:
             row["signature"] = state["signatures"][row["name"]]
             row["country"] = countries.get(row["name"])

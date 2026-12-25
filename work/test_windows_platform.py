@@ -551,6 +551,24 @@ class QtGuiSmokeTest(unittest.TestCase):
                     self.assertFalse(win.settings_page.check_switches["gemini"].isChecked())
                     self.assertIn("Gemini", win.settings_page.follow_hint.text())
                 storage.set_preference("check_gemini", True)
+                # Cost preference combo syncs and persists cleanly in SettingsPage.
+                self.assertEqual(win.settings_page.cost_combo.currentData(), "prefer_low")
+                low_only_idx = win.settings_page.cost_combo.findData("low_only")
+                self.assertGreaterEqual(low_only_idx, 0)
+                win.settings_page.cost_combo.setCurrentIndex(low_only_idx)
+                self.assertEqual(storage.preferences()["cost_mode"], "low_only")
+                # Non-1x multiplier badge appears in ServicePage ranking status.
+                win.service_page._rebuild({
+                    "current": "JP x2.0",
+                    "table": [
+                        {"name": "JP x2.0", "samples": 3, "rate": 1.0, "primary": 0.4, "secondary": 0.4,
+                         "ready": True, "multiplier": 2.0, "error": ""},
+                        {"name": "HK x0.1", "samples": 3, "rate": 1.0, "primary": 0.8, "secondary": 0.8,
+                         "ready": True, "multiplier": 0.1, "error": ""},
+                    ],
+                })
+                self.assertIn("2x", win.service_page.table.item(0, 1).text())
+                self.assertIn("0.1x", win.service_page.table.item(1, 1).text())
                 # Update badge state should update sidebar/settings without popping modal dialog.
                 win.available_update = {"current": "0.4.4", "latest": "0.4.5", "has_update": True}
                 win._sync_update_badge()
@@ -1125,6 +1143,24 @@ class SubscriptionQuotaExclusionTest(unittest.TestCase):
                 self.assertIn(("/proxies/AI-ROUTE-CLAUDE", {"name": "【Socks】C2"}), puts)
                 self.assertNotIn("/proxies/AI-ROUTE-GPT", [ep for ep, _ in puts])
                 self.assertEqual(closed, [("AI-ROUTE", "【Socks】C1"), ("AI-ROUTE-CLAUDE", "【Socks】C2")])
+
+    def test_cleanup_old_update_dirs_removes_stale_keeps_active_and_unrelated(self):
+        import win_updater
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "tmp_updates"
+            old1 = base / "ferry-update-v0.4.18"
+            old2 = base / "ferry-update-v0.4.20"
+            active = base / "ferry-update-v0.4.22"
+            other = base / "unrelated-dir"
+            for d in (old1, old2, active, other):
+                d.mkdir(parents=True)
+                (d / "dummy.bin").write_bytes(b"data")
+            removed = win_updater.cleanup_old_update_dirs(keep_dir=active, base_dir=base)
+            self.assertEqual(removed, 2)
+            self.assertFalse(old1.exists())
+            self.assertFalse(old2.exists())
+            self.assertTrue(active.exists())
+            self.assertTrue(other.exists())
 
 
 if __name__ == "__main__":

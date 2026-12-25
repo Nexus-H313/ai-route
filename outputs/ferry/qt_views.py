@@ -674,9 +674,16 @@ class ServicePage(QWidget):
                 status = "备线 · " + status
             if "country" in row:
                 status += " · " + (row["country"] or "地区未知")
+            mult = row.get("multiplier")
+            if mult is None:
+                mult = ranking.node_multiplier(row["name"])
+            if mult != 1.0:
+                status += " · " + ranking.format_multiplier(mult)
             rate = row.get("rate")
             pair = slot_values(row) or (None, None)
             desc = error_text(row["error"]) if row.get("error") else status
+            if row.get("error") and mult != 1.0:
+                desc += " · 倍率 " + ranking.format_multiplier(mult)
             if row.get("source"):
                 desc = f"订阅「{row['source']}」 · " + desc
             if row.get("retrans") is not None:
@@ -1871,6 +1878,15 @@ class SettingsPage(QWidget):
         self.auto_select_sw = self._toggle_row(
             switch_lay, "自动优选", "auto_select", "允许在实测达到换线条件后切换节点。"
         )
+        self.cost_combo = self._choice_row(
+            switch_lay, "倍率偏好", "cost_mode",
+            [
+                ("prefer_low", "优先低倍率（≤ 1x）"),
+                ("balanced", "不限制（速度优先）"),
+                ("low_only", "尽量避免高倍率（仅应急）"),
+            ],
+            "自动识别节点名中的流量倍率（如 x0.1、1.5倍、x2.0，未标注按 1x 计）。优先低倍率模式在 ≤ 1x 线路健康且较快时不会为提速切向高倍率，并会从高倍率自动回切；仅在故障或慢速时用高倍率兜底。",
+        )
         self.manual_combo = self._choice_row(
             switch_lay, "手动选线保护", "manual_seconds",
             [(900, "15 分钟"), (1800, "30 分钟"), (3600, "1 小时")],
@@ -2061,6 +2077,7 @@ class SettingsPage(QWidget):
         rules = (
             ("线路达标", "最近连续三轮双端成功，近期成功率至少为 80%，两个入口的 P90 耗时均不超过 5 秒，且入口没有连续高重传。"),
             ("主线与备线", "每个 AI 服务按自己的主线出口地区优先复核备线。主线连续两轮失败、连续高重传，或同地区有持续明显更快（综合评分改善至少 20% 且 0.20 秒）的达标线路时自动切换。"),
+            ("流量倍率偏好", "自动从节点名解析流量倍率（如 x0.1、1.5倍、x2.0，未标注按 1x 计）。默认「优先低倍率」在 ≤ 1x 线路健康且 P90 ≤ 2.5 秒时不会为提速切向高倍率，且会从高倍率自动回切到低倍率，但保留高倍率作为断线或慢速兜底。"),
             ("故障与慢速接管", "当前线路断线、不达标或 P90 超过 2.5 秒时，也会跨地区切换到更快的可用线路。手动选线仅在表现良好时保留；需要完全锁死节点时可关闭「自动优选」。"),
         )
         for idx, (title, body) in enumerate(rules):
@@ -2161,6 +2178,7 @@ class SettingsPage(QWidget):
             for combo, key in (
                 (self.review_combo, "review_seconds"),
                 (self.full_combo, "full_seconds"),
+                (self.cost_combo, "cost_mode"),
                 (self.manual_combo, "manual_seconds"),
             ):
                 idx = combo.findData(prefs[key])

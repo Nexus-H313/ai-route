@@ -57,3 +57,9 @@ class ConnectionHistoryTest(unittest.TestCase):
         self.assertEqual(h.Catalog().describe(["AI-ROUTE-GPT"]), ("GPT/Codex", "线路未确认"))
         rows = [dict(id=str(i), started=i, last=i) for i in range(550)]
         self.assertEqual([r["last"] for r in h.recent(rows, 550)], list(range(549, 49, -1)))
+
+    def test_app_name_strips_linux_deleted_suffix(self):
+        self.assertEqual(h.app_name("/usr/bin/agy (deleted)"), "Antigravity")
+        self.assertEqual(h.app_name("/usr/share/code/code (deleted)"), "code")
+        self.assertEqual(h.app_name("/opt/Antigravity-2.42/antigravity-app (deleted)"), "Antigravity")
+        self.assertEqual(h.app_name("", "agy (deleted)"), "Antigravity")

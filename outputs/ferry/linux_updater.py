@@ -22,6 +22,7 @@ from win_updater import (
     UpdateCancelled,
     UpdateError,
     auto_check_enabled,
+    cleanup_old_update_dirs,
     current_version,
     format_release_notes,
     is_newer,
@@ -126,6 +127,8 @@ def download_and_verify(info, on_progress=None, cancel_event=None, dest_dir=None
 
     tag = re.sub(r"[^0-9A-Za-z._-]+", "_", str(info.get("tag") or info.get("latest") or "latest"))
     out_dir = Path(dest_dir) if dest_dir else (Path(tempfile.gettempdir()) / f"ferry-update-{tag}")
+    if dest_dir is None:
+        cleanup_old_update_dirs(keep_dir=out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if use_deb:
         try:

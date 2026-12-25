@@ -119,3 +119,36 @@ class ShortlistTests(unittest.TestCase):
         with patch.object(route_tool.time, "time", return_value=NOW):
             recovered = route_tool.shortlist(history, nodes, "current", "gemini", owners, same_region)
         self.assertIn("c75s4", recovered)
+
+    def test_cost_mode_prefers_low_multiplier_shortlist_and_standby_with_fallback(self):
+        names = ("current", "low1", "low2", "low3", "low4", "fast-x2.0", "fast-x1.8")
+        nodes = {n: {"server": f"srv-{n}"} for n in names}
+        history = {n: measurements(1.0, tcp=0) for n in names}
+        history["fast-x2.0"] = measurements(0.2, tcp=0)
+        history["fast-x1.8"] = measurements(0.25, tcp=0)
+        with patch.object(route_tool.time, "time", return_value=NOW):
+            low_first = route_tool.shortlist(history, nodes, "current", "gemini", cost_mode="prefer_low")
+            speed_first = route_tool.shortlist(history, nodes, "current", "gemini", cost_mode="balanced")
+        self.assertNotIn("fast-x2.0", low_first)
+        self.assertNotIn("fast-x1.8", low_first)
+        self.assertIn("fast-x2.0", speed_first)
+
+        # Fallback: when all low-cost candidates are failed, high-cost working nodes still enter shortlist.
+        down_hist = dict(history)
+        for n in ("low1", "low2", "low3", "low4"):
+            down_hist[n] = measurements(None)
+        with patch.object(route_tool.time, "time", return_value=NOW):
+            fallback = route_tool.shortlist(down_hist, nodes, "current", "gemini", cost_mode="prefer_low")
+        self.assertIn("fast-x2.0", fallback)
+
+        # standby_for prefers <= 1x over faster > 1x when cost_mode="prefer_low".
+        stats = route_tool.ranking.assess(history, names, NOW)
+        diversity = {n: (False, False) for n in names if n != "current"}
+        self.assertEqual(
+            route_tool.standby_for(stats, diversity, "current", cost_mode="balanced"),
+            "fast-x2.0",
+        )
+        self.assertIn(
+            route_tool.standby_for(stats, diversity, "current", cost_mode="prefer_low"),
+            {"low1", "low2", "low3", "low4"},
+        )

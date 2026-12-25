@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 import math
 from numbers import Real
+import re
 
 from targets import ENDPOINT_SLOTS, LEGACY_ENDPOINT_SLOTS, slot_values
 
@@ -23,6 +24,40 @@ MIN_PAIRED_TRANSPORT_BYTES = 6144
 HIGH_RETRANS = 0.15
 LOW_RETRANS = 0.02
 RETRANS_PENALTY_SECONDS = 1.0
+LOW_COST_MAX = 1.0
+MAX_MULTIPLIER = 20.0
+
+_MULT_PATTERNS = (
+    re.compile(r"(?:倍率|流量倍率)\s*[:：]?\s*(\d{1,2}(?:\.\d{1,2})?)(?![\d.])"),
+    re.compile(r"(?<![A-Za-z0-9.:])[xX×\*]\s*(\d{1,2}(?:\.\d{1,2})?)(?![A-Za-z0-9.])"),
+    re.compile(r"(?<![A-Za-z0-9.:])(\d{1,2}(?:\.\d{1,2})?)\s*(?:[xX×](?![A-Za-z0-9.])|倍率?)"),
+)
+
+
+def node_multiplier(name):
+    """Parse traffic multiplier from a node name (e.g. x0.1, 1.5倍, x2.0). Defaults to 1.0."""
+    text = str(name or "")
+    for pattern in _MULT_PATTERNS:
+        for match in pattern.finditer(text):
+            try:
+                value = float(match.group(1))
+            except ValueError:
+                continue
+            if 0.0 <= value <= MAX_MULTIPLIER:
+                return round(value, 2)
+    return 1.0
+
+
+def is_high_cost(name):
+    """Return True when a node advertises a traffic multiplier strictly above 1.0x."""
+    return node_multiplier(name) > LOW_COST_MAX
+
+
+def format_multiplier(value):
+    """Format a parsed traffic multiplier cleanly (e.g. 2.0 -> '2x', 0.1 -> '0.1x')."""
+    num = round(float(value), 2)
+    text = f"{num:.2f}".rstrip("0").rstrip(".")
+    return f"{text}x"
 
 
 @dataclass(frozen=True)
@@ -193,7 +228,8 @@ def _paired_transport(candidate_rows, base_rows):
 
 
 def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, diversity=None,
-           stable_primary=False, failover_only=False, same_region=(), blocked=(), avoid_region=()):
+           stable_primary=False, failover_only=False, same_region=(), blocked=(), avoid_region=(),
+           cost_mode="balanced"):
     """Return a suggested switch without mutating measurements or the selector.
 
     history[name] stores dicts with ts and either primary/secondary or legacy
@@ -223,8 +259,13 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
     high_retrans = base.transport_level == "high"
     slow_base = base.tail_seconds is not None and base.tail_seconds > SLOW_TAIL_SECONDS
     manual_hold = now < manual_until
+    cost_aware = cost_mode in ("prefer_low", "low_only")
+    strict_low = cost_mode == "low_only"
+    mults = {name: node_multiplier(name) for name in rows}
+    base_high_cost = mults[current] > LOW_COST_MAX
     if (not model_refused and not outage and not manual_hold and not slow_base
             and not (established and high_retrans)
+            and not (cost_aware and base_high_cost)
             and last_switch > 0 and now - last_switch < DWELL_SECONDS):
         return stay("当前线路处于 30 分钟最短驻留期")
     candidates = [(name, s) for name, s in stats.items() if name != current and name not in blocked
@@ -233,23 +274,40 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
     prefer_low = model_refused or outage or base.transport_level == "high"
     path_order = diversity if outage and diversity else {}
     effective_same = () if (model_refused and current in avoid_region) else same_region
-    candidates.sort(key=lambda x: (not x[1].ready, x[0] in avoid_region, x[0] not in effective_same,
+    candidates.sort(key=lambda x: (not x[1].ready, x[0] in avoid_region,
+                                   cost_aware and mults[x[0]] > LOW_COST_MAX,
+                                   mults[x[0]] if (cost_aware and mults[x[0]] > LOW_COST_MAX) else 0.0,
+                                   x[0] not in effective_same,
                                    path_order.get(x[0], (False, False)),
                                    prefer_low and x[1].transport_level != "low", x[1].score,
-                                   -x[1].success_rate, -x[1].samples, x[0]))
+                                   -x[1].success_rate, -x[1].samples,
+                                   mults[x[0]] if cost_aware else 0.0, x[0]))
     if model_refused:
         if candidates:
-            return Decision(candidates[0][0], "当前线路地区不受支持或被地区限制，切换到已复核的候选", stats)
+            target = candidates[0][0]
+            suffix = f"（暂无可用低倍率备线，临时使用 {format_multiplier(mults[target])} 应急）" if (cost_aware and mults[target] > LOW_COST_MAX) else ""
+            return Decision(target, "当前线路地区不受支持或被地区限制，切换到已复核的候选" + suffix, stats)
         return stay("当前线路地区不受支持或被地区限制，暂未找到已复核的可用备线")
     if not candidates:
         return stay("尊重手动选线，暂缓自动切换" if manual_hold else "没有同时满足近期双端成功、响应耗时和入口重传条件的备选线路")
     if outage:
+        target = candidates[0][0]
+        cost_note = f"（暂用 {format_multiplier(mults[target])} 应急）" if (cost_aware and mults[target] > LOW_COST_MAX) else ""
         if not candidates[0][1].ready:
             prefix = "应急切换：手动所选线路连续两轮有端点失败" if manual_hold else "应急切换：当前线路连续两轮有端点失败"
-            return Decision(candidates[0][0], prefix + "，仅余双端可达但入口高重传的候选", stats)
+            return Decision(target, prefix + "，仅余双端可达但入口高重传的候选" + cost_note, stats)
         if manual_hold:
-            return Decision(candidates[0][0], "手动所选线路连续两轮有端点失败，优先保障可用并切换至已连续三轮双端成功的候选", stats)
-        return Decision(candidates[0][0], "当前线路连续两轮有端点失败，候选线路已连续三轮双端成功", stats)
+            return Decision(target, "手动所选线路连续两轮有端点失败，优先保障可用并切换至已连续三轮双端成功的候选" + cost_note, stats)
+        return Decision(target, "当前线路连续两轮有端点失败，候选线路已连续三轮双端成功" + cost_note, stats)
+    if cost_aware and base_high_cost and not manual_hold:
+        for name, s in candidates:
+            if (mults[name] <= LOW_COST_MAX and s.ready
+                    and s.tail_seconds is not None and s.tail_seconds <= SLOW_TAIL_SECONDS):
+                return Decision(
+                    name,
+                    f"当前线路为高倍率（{format_multiplier(mults[current])}），切回低倍率达标线路（{format_multiplier(mults[name])}）以节省流量",
+                    stats,
+                )
     if established and base.ready and not slow_base:
         return stay("当前线路持续达标，继续使用主线")
     if base.samples < 3 or base.score is None:
@@ -258,6 +316,9 @@ def decide(history, eligible, current, now, *, last_switch=0, manual_until=0, di
     # only cross regions when the active route is degraded or genuinely slow.
     allow_cross_region = not same_region or not base.ready or slow_base
     for name, s in candidates:
+        if cost_aware and not base_high_cost and mults[name] > LOW_COST_MAX:
+            if strict_low or (base.ready and not slow_base):
+                continue
         if not allow_cross_region and name not in same_region:
             continue
         if s.success_rate < base.success_rate:
