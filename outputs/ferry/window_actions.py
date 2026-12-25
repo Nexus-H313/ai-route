@@ -33,8 +33,13 @@ class WindowActionsMixin:
         minute = int(time.time() // 60)
         if not self.management.toggling and (not isinstance(self.source_stamp, tuple) or self.source_stamp[:2] != (stamp, minute)):
             doc = subscription.load()
+            try:
+                active_follow = subscription.general_follow()
+            except Exception:
+                active_follow = ""
             view_sig = (
                 stamp,
+                active_follow,
                 tuple((s["id"], subscription.source_enabled(s)) for s in doc.get("sources", [])),
                 tuple(sorted(doc.get("excluded", {}).items())),
                 tuple(sorted(doc.get("all_unavailable", {}).items())),
@@ -93,9 +98,18 @@ class WindowActionsMixin:
                 except Exception:
                     client_issues = []
             view.set_client_issues(client_issues, busy=view.desktop_busy)
-            view.follow.set_sensitive(bool(idle and ready))
-            with view.follow.handler_block(view.follow_handler):
-                view.follow.set_active_id(subscription.general_follow())
+            doc = subscription.load() if stamp else {}
+            all_nodes = subscription.all_proxy_nodes(doc) if doc else []
+            try:
+                current_follow = subscription.general_follow()
+            except Exception:
+                current_follow = "gemini"
+            view.set_follow_state(
+                subscription.general_follow_options(doc),
+                [n["name"] for n in all_nodes],
+                current_follow,
+                bool(idle and ready),
+            )
             view.engine_label.set_text("Mihomo" if engine == "mihomo" else engine)
             automatic = bool(stamp and route_tool.auto_core_enabled())
             status = "后台自动接管已启用" if automatic else "后台自动接管未启用"

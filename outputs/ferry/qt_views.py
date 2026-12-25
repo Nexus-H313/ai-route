@@ -1123,8 +1123,13 @@ class SourcesPage(QWidget):
             stamp = None
         doc = _cached_source_doc()
         sources = doc.get("sources", [])
+        try:
+            active_follow = subscription.general_follow()
+        except Exception:
+            active_follow = ""
         view_stamp = (
             stamp,
+            active_follow,
             tuple((s["id"], subscription.source_enabled(s)) for s in sources),
             tuple(sorted(doc.get("excluded", {}).items())),
             tuple(sorted(doc.get("all_unavailable", {}).items())),
@@ -1271,16 +1276,32 @@ class ProxyPage(QWidget):
         desk_lay.addWidget(make_divider())
         follow_row = QHBoxLayout()
         follow_row.setSpacing(10)
-        follow_row.addWidget(make_label("非大陆流量跟随", wrap=False))
+        follow_row.addWidget(make_label("非大陆流量", wrap=False))
         self.follow_combo = FerryComboBox()
-        self.follow_combo.setMinimumWidth(140)
-        for key, label in (("openai", "GPT / Codex"), ("claude", "Claude"), ("gemini", "Gemini")):
+        self.follow_combo.setMinimumWidth(190)
+        for key, label in (("gemini", "跟随 Gemini"), ("claude", "跟随 Claude"), ("openai", "跟随 GPT / Codex")):
             self.follow_combo.addItem(label, key)
-        self.follow_combo.setToolTip("大陆和局域网直连，其他普通流量跟随所选服务的线路。")
+        self.follow_combo.setToolTip("大陆和局域网直连；非大陆普通流量可跟随某个 AI 服务，也可独立走低倍率、指定订阅或单个节点。")
         self.follow_combo.currentIndexChanged.connect(self._follow_changed)
         follow_row.addWidget(self.follow_combo)
         follow_row.addStretch()
         desk_lay.addLayout(follow_row)
+
+        self.follow_node_wrap = QWidget()
+        fn_lay = QHBoxLayout(self.follow_node_wrap)
+        fn_lay.setContentsMargins(0, 0, 0, 0)
+        fn_lay.setSpacing(10)
+        fn_lay.addWidget(make_label("普通流量节点", wrap=False))
+        self.follow_node_combo = FerryComboBox()
+        self.follow_node_combo.setMinimumWidth(190)
+        self.follow_node_combo.currentIndexChanged.connect(self._follow_node_changed)
+        fn_lay.addWidget(self.follow_node_combo, 1)
+        self.follow_node_wrap.setVisible(False)
+        desk_lay.addWidget(self.follow_node_wrap)
+
+        self.follow_hint = make_label("大陆和局域网直连，其他普通流量跟随所选 AI 服务的当前线路。", "kicker")
+        desk_lay.addWidget(self.follow_hint)
+
         self.follow_feedback = make_label("", "muted")
         self.follow_feedback.setVisible(False)
         desk_lay.addWidget(self.follow_feedback)
@@ -1359,7 +1380,7 @@ class ProxyPage(QWidget):
         layout.addStretch()
 
     def apply_theme(self, mode):
-        for combo in (self.follow_combo, self.preset_combo, self.node_combo):
+        for combo in (self.follow_combo, self.follow_node_combo, self.preset_combo, self.node_combo):
             combo.set_theme_mode(mode)
 
     def _clear_core_result(self):
@@ -1373,18 +1394,15 @@ class ProxyPage(QWidget):
         self.copy_feedback.setText("已复制代理地址。")
         self.copy_feedback.setVisible(True)
 
-    def _follow_changed(self):
-        if self.syncing or self.busy:
-            return
-        preset = self.follow_combo.currentData()
-        if not preset:
+    def _apply_follow(self, target):
+        if not target or self.busy:
             return
         self.busy = True
         self.follow_feedback.setText("正在更新普通流量分流…")
         self.follow_feedback.setVisible(True)
 
         def run():
-            return route_tool.desktop_operation("follow", preset)
+            return route_tool.desktop_operation("follow", target)
 
         def done(ok, value):
             self.busy = False
@@ -1392,8 +1410,31 @@ class ProxyPage(QWidget):
             self.follow_feedback.setText(msg)
             self.follow_feedback.setVisible(bool(msg))
             self.refresh()
+            self.owner.refresh_all()
 
         self.owner.bridge.run(run, done)
+
+    def _follow_changed(self):
+        if self.syncing or self.busy:
+            return
+        key = self.follow_combo.currentData()
+        if not key:
+            return
+        if key == "node":
+            self.follow_node_wrap.setVisible(self.follow_node_combo.count() > 0)
+            node = self.follow_node_combo.currentData()
+            if node:
+                self._apply_follow("node:" + node)
+        else:
+            self.follow_node_wrap.setVisible(False)
+            self._apply_follow(key)
+
+    def _follow_node_changed(self):
+        if self.syncing or self.busy or self.follow_combo.currentData() != "node":
+            return
+        node = self.follow_node_combo.currentData()
+        if node:
+            self._apply_follow("node:" + node)
 
     def _core_action(self, action):
         if self.busy:
@@ -1445,10 +1486,51 @@ class ProxyPage(QWidget):
 
         self.syncing = True
         try:
-            idx = self.follow_combo.findData(subscription.general_follow())
+            doc = _cached_source_doc()
+            options = subscription.general_follow_options(doc)
+            existing_opts = [(self.follow_combo.itemData(i), self.follow_combo.itemText(i))
+                             for i in range(self.follow_combo.count())]
+            if existing_opts != options:
+                self.follow_combo.clear()
+                for key, lbl in options:
+                    self.follow_combo.addItem(lbl, key)
+            try:
+                cur_follow = subscription.general_follow()
+            except Exception:
+                cur_follow = "gemini"
+            mode = "node" if isinstance(cur_follow, str) and cur_follow.startswith("node:") else cur_follow
+            node_target = cur_follow[5:] if mode == "node" else ""
+            idx = self.follow_combo.findData(mode)
+            if idx < 0:
+                idx = self.follow_combo.findData("gemini")
             if idx >= 0:
                 self.follow_combo.setCurrentIndex(idx)
-            doc = _cached_source_doc()
+
+            all_names = [n["name"] for n in subscription.all_proxy_nodes(doc)] if doc else []
+            existing_fn = [self.follow_node_combo.itemData(i) for i in range(self.follow_node_combo.count())]
+            if existing_fn != all_names:
+                prev_fn = self.follow_node_combo.currentData()
+                self.follow_node_combo.clear()
+                for n in all_names:
+                    self.follow_node_combo.addItem(n, n)
+                pos = self.follow_node_combo.findData(node_target or prev_fn)
+                if pos >= 0:
+                    self.follow_node_combo.setCurrentIndex(pos)
+            elif node_target:
+                pos = self.follow_node_combo.findData(node_target)
+                if pos >= 0:
+                    self.follow_node_combo.setCurrentIndex(pos)
+            self.follow_node_wrap.setVisible(mode == "node" and bool(all_names))
+            if mode == "low_cost":
+                hint = "自动在可用低倍率节点中择优并故障切换，与 AI 专线分开计费。"
+            elif isinstance(mode, str) and mode.startswith("source:"):
+                hint = "自动在该订阅内择优并故障切换；即使该订阅暂停了 AI 选线仍可单独用于普通流量。"
+            elif mode == "node":
+                hint = "非大陆普通流量固定走所选节点，AI 服务仍按各自独立线路运行。"
+            else:
+                hint = "大陆和局域网直连，其他普通流量跟随所选 AI 服务的当前线路。"
+            self.follow_hint.setText(hint)
+
             names = [n["name"] for n in doc.get("nodes", [])]
             existing = [self.node_combo.itemData(i) for i in range(self.node_combo.count())]
             if existing != ["", *names]:
@@ -1474,6 +1556,7 @@ class ProxyPage(QWidget):
 
         free = bool(powered and enabled and not self.busy)
         self.follow_combo.setEnabled(free)
+        self.follow_node_combo.setEnabled(free and self.follow_node_combo.count() > 0)
         self.compare_btn.setEnabled(free)
         self.restore_btn.setEnabled(free and engine == "sing-box")
         self.use_btn.setText("切换到 " + other)

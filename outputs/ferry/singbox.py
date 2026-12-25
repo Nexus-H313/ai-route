@@ -132,11 +132,22 @@ def request(controller, method, path, body=None):
         client.close()
 
 
-def service(nodes, iface, port, groups, domains, engine, directory, dns_servers, follow=desktop_routes.DEFAULT_FOLLOW):
+def service(nodes, iface, port, groups, domains, engine, directory, dns_servers,
+            follow=desktop_routes.DEFAULT_FOLLOW, doc=None):
     outbounds, _ = convert(nodes, iface)
     names = [b["tag"] for b in outbounds]
     if not names:
         raise ControlError("这份订阅没有当前版本支持的 sing-box 节点。")
+    all_names = list(names)
+    extra_nodes = doc.get("extra_web_nodes", []) if isinstance(doc, dict) else []
+    if extra_nodes:
+        extra_outbounds, _ = convert(extra_nodes, iface)
+        seen = set(all_names)
+        for item in extra_outbounds:
+            if item["tag"] not in seen:
+                outbounds.append(item)
+                all_names.append(item["tag"])
+                seen.add(item["tag"])
     for group in groups.values():
         default = engine.get("choices", {}).get(group)
         outbounds.append({"type":"selector", "tag":group, "outbounds":names,
@@ -154,7 +165,8 @@ def service(nodes, iface, port, groups, domains, engine, directory, dns_servers,
     config["experimental"] = {
         "clash_api":{"external_controller":f"127.0.0.1:{engine['port']}", "secret":engine["secret"]},
         "cache_file":{"enabled":True, "path":str(directory / "sing-cache.db")}}
-    return desktop_routes.singbox(config, nodes, groups, follow, iface)
+    return desktop_routes.singbox(config, nodes + extra_nodes, groups, follow, iface,
+                                  doc=doc, ai_names=names, all_names=all_names)
 
 
 def probes(nodes, addresses, ports, token, iface):

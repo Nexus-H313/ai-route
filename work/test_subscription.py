@@ -847,6 +847,49 @@ class SubscriptionTest(unittest.TestCase):
                 self.assertEqual(fetch(ordinary),b"primary-path")
                 self.assertEqual(fetch("http://chatgpt.com/fixture"),b"backup-path")
 
+    def test_decoupled_general_traffic_paused_source_low_cost_and_node_on_both_cores(self):
+        import connection_history as history
+        doc = self.add_two()
+        second = next(s for s in doc["sources"] if s["label"] == "同事")
+        # Pause 同事 from AI route selection while keeping it available for decoupled general web traffic.
+        route_tool.change_source("disable", label="同事")
+        doc = sub.load()
+        self.assertEqual([n["name"] for n in doc["nodes"]], ["A", "B"])
+        self.assertEqual([n["name"] for n in doc["extra_web_nodes"]], ["【同事】A"])
+
+        def fetch(url):
+            return subprocess.check_output(["curl", "-qsS", "--fail", "--max-time", "3", "--noproxy", "",
+                                            "-x", f"http://127.0.0.1:{sub.proxy_port()}", url])
+
+        ordinary = "http://outside.invalid/regular"
+        src_key = "source:" + second["id"]
+        for engine in ("mihomo", "sing-box"):
+            with self.subTest(engine=engine), patch.object(control, "_uplink", return_value="lo"):
+                if engine == "sing-box":
+                    sub.change_engine(doc, engine, sub.group_choices())
+                    self.assertEqual(sub.general_follow(), "node:【同事】A")
+                    self.assertEqual(fetch(ordinary), b"backup-path")
+                # 1) Bind general traffic to paused subscription 同事 -> general goes backup-path, AI stays primary-path.
+                sub.set_general_follow(src_key)
+                self.assertEqual(fetch(ordinary), b"backup-path")
+                self.assertEqual(fetch("http://chatgpt.com/fixture"), b"primary-path")
+                self.assertIn("普通非大陆流量", sub.source_status_note(doc, second))
+                # Connection attribution maps paused-source general traffic cleanly to 同事.
+                catalog = history.Catalog()
+                catalog.refresh()
+                self.assertEqual(catalog.owners.get("【同事】A"), second["id"])
+                self.assertEqual(
+                    catalog.describe(["【同事】A", f"AI-ROUTE-WEB-SRC-{second['id']}", catalog.web]),
+                    ("普通", "【同事】A"),
+                )
+                # 2) Switch general traffic to independent low_cost auto-select.
+                sub.set_general_follow("low_cost")
+                self.assertEqual(fetch(ordinary), b"primary-path")
+                # 3) Pin general traffic directly to fixed node 【同事】A.
+                sub.set_general_follow("node:【同事】A")
+                self.assertEqual(fetch(ordinary), b"backup-path")
+                self.assertEqual(fetch("http://chatgpt.com/fixture"), b"primary-path")
+
     def test_usage_is_per_source_and_metadata_only_updates_do_not_rescan(self):
         self.listener.subscription_info = {"/profile?token=local-test":"upload=20;download=30;total=100;expire=0"}
         before = self.add_two()

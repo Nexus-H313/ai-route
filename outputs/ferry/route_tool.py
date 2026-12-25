@@ -1011,7 +1011,7 @@ def desktop_operation(action, preset=None):
     with scan_lock(wait=True):
         if action == "follow":
             subscription.set_general_follow(preset)
-            return f"非大陆流量已跟随 {PRESETS[preset].title} 的当前线路。"
+            return subscription.general_follow_label(preset)
         raise ValueError("未知系统代理操作")
 
 

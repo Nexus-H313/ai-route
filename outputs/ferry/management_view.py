@@ -91,11 +91,13 @@ class ProxyContent(Gtk.Box):
 class NodePicker(Gtk.MenuButton):
     __gsignals__ = {"changed": (GObject.SignalFlags.RUN_LAST, None, ())}
 
-    def __init__(self):
+    def __init__(self, *, include_default=True, empty_label="当前节点", accessible_name="内核复测节点"):
         super().__init__()
+        self.include_default = include_default
+        self.empty_label = empty_label
         self.names = ()
         self.node = ""
-        self.caption = Gtk.Label(label="当前节点", xalign=0)
+        self.caption = Gtk.Label(label=empty_label, xalign=0)
         self.caption.set_ellipsize(Pango.EllipsizeMode.END)
         self.caption.set_max_width_chars(16)
         self.caption.set_width_chars(16)
@@ -103,16 +105,17 @@ class NodePicker(Gtk.MenuButton):
         contents.pack_start(self.caption, True, True, 0)
         contents.pack_end(Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU), False, False, 0)
         self.add(contents)
-        self.get_accessible().set_name("内核复测节点")
+        self.get_accessible().set_name(accessible_name)
 
         self.menu = Gtk.Popover()
         self.menu.set_position(Gtk.PositionType.BOTTOM)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, border_width=8)
         self.search = Gtk.SearchEntry(placeholder_text="搜索节点名称")
-        self.search.get_accessible().set_name("搜索复测节点")
+        self.search.get_accessible().set_name("搜索节点")
         box.pack_start(self.search, False, False, 0)
         self.store = Gtk.ListStore(str, str)
-        self.store.append(("", "当前节点"))
+        if self.include_default:
+            self.store.append(("", self.empty_label))
         self.matches = self.store.filter_new()
         self.query = ""
         self.matches.set_visible_func(lambda model, row, _: self.query in model[row][1].casefold())
@@ -151,10 +154,12 @@ class NodePicker(Gtk.MenuButton):
     def set_active_id(self, node):
         if node and node not in self.names:
             return False
+        if not node and not self.include_default and self.names:
+            node = self.names[0]
         if node != self.node:
             self.node = node
-            self.caption.set_text(node or "当前节点")
-            self.set_tooltip_text(node or "使用所选服务的当前节点")
+            self.caption.set_text(node or self.empty_label)
+            self.set_tooltip_text(node or ("使用所选服务的当前节点" if self.include_default else self.empty_label))
             self.emit("changed")
         return True
 
@@ -164,11 +169,12 @@ class NodePicker(Gtk.MenuButton):
             return
         self.names = names
         self.store.clear()
-        self.store.append(("", "当前节点"))
+        if self.include_default:
+            self.store.append(("", self.empty_label))
         for name in names:
             self.store.append((name, name))
         if self.node not in names:
-            self.set_active_id("")
+            self.set_active_id("" if self.include_default else (names[0] if names else ""))
         self.select_match(self.node)
 
     def select_match(self, node):
@@ -324,16 +330,29 @@ class ManagementView:
         takeover_row.pack_end(self.takeover, False, False, 0)
         desktop.pack_start(takeover_row, False, False, 0)
         desktop.pack_start(Gtk.Separator(), False, False, 0)
+        self._syncing_follow = False
+        self._follow_options = ()
         controls = Gtk.Box(spacing=10)
-        controls.pack_start(text("非大陆流量跟随"), False, False, 0)
+        controls.pack_start(text("非大陆流量"), False, False, 0)
         self.follow = Gtk.ComboBoxText()
-        for key,label in (("openai","GPT / Codex"),("claude","Claude"),("gemini","Gemini")):
-            self.follow.append(key,label)
-        self.follow.get_accessible().set_name("非大陆流量跟随的 AI 线路")
-        self.follow.set_tooltip_text("大陆和局域网直连，其他普通流量跟随所选服务的线路。")
-        self.follow_handler = self.follow.connect("changed", lambda w:desktop_action("follow",w.get_active_id()))
+        for key, label in (("gemini", "跟随 Gemini"), ("claude", "跟随 Claude"), ("openai", "跟随 GPT / Codex")):
+            self.follow.append(key, label)
+        self.follow.get_accessible().set_name("非大陆普通流量分流方式")
+        self.follow.set_tooltip_text("大陆和局域网直连；非大陆普通流量可跟随某个 AI 服务，也可独立走低倍率、指定订阅或单个节点。")
+        self.follow_handler = self.follow.connect("changed", self._on_follow_changed)
         controls.pack_start(self.follow, False, False, 0)
         desktop.pack_start(controls, False, False, 0)
+        self.follow_node_row = Gtk.Box(spacing=10)
+        self.follow_node_row.pack_start(text("普通流量节点"), False, False, 0)
+        self.follow_node = NodePicker(include_default=False, empty_label="选择节点", accessible_name="普通流量指定节点")
+        self.follow_node_handler = self.follow_node.connect("changed", self._on_follow_node_changed)
+        self.follow_node_row.pack_start(self.follow_node, False, False, 0)
+        self.follow_node_row.show_all()
+        self.follow_node_row.set_no_show_all(True)
+        self.follow_node_row.hide()
+        desktop.pack_start(self.follow_node_row, False, False, 0)
+        self.follow_hint = text("大陆和局域网直连，其他普通流量跟随所选 AI 服务的当前线路。", "route-kicker")
+        desktop.pack_start(self.follow_hint, False, False, 0)
         self.desktop_busy = False
         self.client_alerts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.client_alerts.set_no_show_all(True)
@@ -573,6 +592,70 @@ class ManagementView:
             return
         self.row_enabled[name] = bool(enabled)
         self.change_source("enable" if enabled else "disable", None, name)
+
+    def _on_follow_changed(self, widget):
+        if self._syncing_follow:
+            return
+        key = widget.get_active_id()
+        if not key:
+            return
+        if key == "node":
+            self.follow_node_row.show()
+            target = self.follow_node.get_active_id() or (self.follow_node.names[0] if self.follow_node.names else "")
+            if target:
+                self._syncing_follow = True
+                try:
+                    self.follow_node.set_active_id(target)
+                finally:
+                    self._syncing_follow = False
+                self.desktop_action("follow", "node:" + target)
+        else:
+            self.follow_node_row.hide()
+            self.desktop_action("follow", key)
+
+    def _on_follow_node_changed(self, widget):
+        if self._syncing_follow or self.follow.get_active_id() != "node":
+            return
+        target = widget.get_active_id()
+        if target:
+            self.desktop_action("follow", "node:" + target)
+
+    def set_follow_state(self, options, node_names, current_follow, sensitive):
+        options = tuple(options)
+        mode = "node" if isinstance(current_follow, str) and current_follow.startswith("node:") else current_follow
+        node_target = current_follow[5:] if mode == "node" else ""
+        self._syncing_follow = True
+        try:
+            if options != self._follow_options:
+                self._follow_options = options
+                self.follow.remove_all()
+                for key, label in options:
+                    self.follow.append(key, label)
+            valid_keys = {k for k, _ in options}
+            if mode not in valid_keys:
+                mode = "gemini"
+            if self.follow.get_active_id() != mode:
+                self.follow.set_active_id(mode)
+            self.follow_node.set_nodes(node_names)
+            if node_target and node_target in self.follow_node.names:
+                self.follow_node.set_active_id(node_target)
+            if mode == "node" and node_names:
+                self.follow_node_row.show()
+            else:
+                self.follow_node_row.hide()
+            self.follow.set_sensitive(sensitive)
+            self.follow_node.set_sensitive(sensitive and bool(node_names))
+            if mode == "low_cost":
+                hint = "自动在可用低倍率节点中择优并故障切换，与 AI 专线分开计费。"
+            elif isinstance(mode, str) and mode.startswith("source:"):
+                hint = "自动在该订阅内择优并故障切换；即使该订阅暂停了 AI 选线仍可单独用于普通流量。"
+            elif mode == "node":
+                hint = "非大陆普通流量固定走所选节点，AI 服务仍按各自独立线路运行。"
+            else:
+                hint = "大陆和局域网直连，其他普通流量跟随所选 AI 服务的当前线路。"
+            self.follow_hint.set_text(hint)
+        finally:
+            self._syncing_follow = False
 
     def set_core_nodes(self, nodes):
         self.core_node.set_nodes(node["name"] for node in nodes)

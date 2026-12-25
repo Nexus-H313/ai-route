@@ -169,7 +169,12 @@ def source_status_note(doc, src):
     excluded = doc.get("excluded", {})
     if sid in excluded:
         if excluded[sid] == "disabled":
-            return "已手动暂停 · 不参与选线与后台检测"
+            try:
+                if general_follow() == desktop_routes.WEB_SOURCE_PREFIX + str(sid):
+                    return "已暂停 AI 选线 · 当前正用于普通非大陆流量"
+            except control.ControlError:
+                pass
+            return "已手动暂停 · 不参与 AI 选线与后台检测"
         label = _UNAVAILABLE_LABELS.get(excluded[sid], "订阅不可用")
         return f"{label} · 已自动暂停线路（恢复额度后更新即可纳入）"
     all_unavail = doc.get("all_unavailable", {})
@@ -177,6 +182,11 @@ def source_status_note(doc, src):
         label = _UNAVAILABLE_LABELS.get(all_unavail[sid], "订阅不可用")
         return f"{label} · 当前无其他可用订阅，暂保留线路"
     return ""
+
+
+def all_proxy_nodes(doc):
+    """Return AI-active nodes plus any nodes kept for decoupled general-traffic routing."""
+    return list(doc.get("nodes", [])) + list(doc.get("extra_web_nodes", []))
 
 
 def pool(identity, sources, *, now=None):
@@ -188,7 +198,9 @@ def pool(identity, sources, *, now=None):
     """
     occupied = set()
     owners = {}
+    web_owners = {}
     nodes = []
+    extra_web_nodes = []
     for src in sources:
         saved = src.get("aliases", {})
         src["aliases"] = {n["name"]:saved[n["name"]] for n in src["nodes"] if n["name"] in saved}
@@ -215,6 +227,8 @@ def pool(identity, sources, *, now=None):
         all_unavailable = dict(disabled)
     for src in sources:
         active = src["id"] not in excluded
+        web_only = (not active and excluded.get(src["id"]) == "disabled"
+                    and not source_unavailable_reason(src, now=now))
         for node in src["nodes"]:
             name = node["name"]
             alias = src["aliases"].get(name)
@@ -230,7 +244,12 @@ def pool(identity, sources, *, now=None):
             if active:
                 nodes.append(dict(node, name=alias))
                 owners[alias] = src["id"]
+                web_owners[alias] = src["id"]
+            elif web_only:
+                extra_web_nodes.append(dict(node, name=alias))
+                web_owners[alias] = src["id"]
     return {"id":identity, "sources":sources, "nodes":nodes, "owners":owners,
+            "extra_web_nodes":extra_web_nodes, "web_owners":web_owners,
             "excluded":excluded, "all_unavailable":all_unavailable,
             "skipped":sum(src.get("skipped",0) for src in sources)}
 
@@ -339,15 +358,16 @@ def config(doc, uplink=None, state=None):
     info = uplink or current_uplink()
     iface = info["interface"]
     servers = [_mihomo_nameserver(addr, iface) for addr in info["dns"]]
-    names = [node["name"] for node in doc["nodes"]]
+    ai_names = [node["name"] for node in doc["nodes"]]
+    proxy_nodes = all_proxy_nodes(doc)
     rules = [f"DOMAIN-SUFFIX,{domain},{GROUPS[service]}" for service, domains in SERVICE_DOMAINS.items()
              for domain in domains]
     cfg = {"mode": "rule", "mixed-port": proxy_port(), "allow-lan": False, "bind-address": "127.0.0.1",
            "log-level": "silent",
            "profile": {"store-selected": True}, "dns": {"enable": True, "enhanced-mode": "redir-host",
            "nameserver": servers or ["system"], "proxy-server-nameserver": servers or ["system"]},
-           "tun": {"enable": False}, "proxies": doc["nodes"],
-           "proxy-groups": [{"name": name, "type": "select", "proxies": names} for name in GROUPS.values()],
+           "tun": {"enable": False}, "proxies": proxy_nodes,
+           "proxy-groups": [{"name": name, "type": "select", "proxies": ai_names} for name in GROUPS.values()],
            "rules": rules}
     if iface:
         cfg["interface-name"] = iface
@@ -357,7 +377,7 @@ def config(doc, uplink=None, state=None):
         cfg["secret"] = ctrl["secret"]
     else:
         cfg["external-controller-unix"] = str(sock_path())
-    return desktop_routes.mihomo(cfg, doc["nodes"], GROUPS, general_follow())
+    return desktop_routes.mihomo(cfg, proxy_nodes, GROUPS, general_follow(), doc=doc, ai_names=ai_names)
 
 
 def engine_state():
@@ -376,14 +396,75 @@ def write_engine(state):
     write_private("engine.json", state)
 
 
+def valid_general_follow(value):
+    if not isinstance(value, str) or not value:
+        return False
+    if value in GROUPS or value == desktop_routes.WEB_LOW_COST:
+        return True
+    if value.startswith(desktop_routes.WEB_SOURCE_PREFIX) and len(value) > len(desktop_routes.WEB_SOURCE_PREFIX):
+        return True
+    if value.startswith(desktop_routes.WEB_NODE_PREFIX) and len(value) > len(desktop_routes.WEB_NODE_PREFIX):
+        return True
+    return False
+
+
 def general_follow():
     try:
         value = json.loads((directory() / "follow.json").read_text(encoding="utf-8"))["preset"]
     except FileNotFoundError:
         return desktop_routes.DEFAULT_FOLLOW
-    if value not in GROUPS:
+    if not valid_general_follow(value):
         raise control.ControlError("普通流量的线路设置无效。")
     return value
+
+
+def web_plan_for(doc, engine_name=None, follow=None):
+    name = engine_name or engine_state()["name"]
+    ai_eligible, _ = eligible_nodes(doc, name)
+    ai_names = list(ai_eligible)
+    extra = doc.get("extra_web_nodes", [])
+    if name == "mihomo" or not extra:
+        all_names = ai_names + [n["name"] for n in extra]
+    else:
+        supported, _ = singbox.convert(extra, "")
+        all_names = ai_names + [b["tag"] for b in supported]
+    return desktop_routes.web_plan(doc, ai_names, all_names, GROUPS,
+                                   general_follow() if follow is None else follow)
+
+
+def general_follow_options(doc=None):
+    """Return ordered (key, label) choices for the non-China general traffic dropdown."""
+    doc = load() if doc is None else doc
+    items = [
+        ("gemini", "跟随 Gemini"),
+        ("claude", "跟随 Claude"),
+        ("openai", "跟随 GPT / Codex"),
+    ]
+    if doc and doc.get("nodes"):
+        items.append((desktop_routes.WEB_LOW_COST, "独立低倍率（自动优选）"))
+        plan = web_plan_for(doc)
+        for sid, label, _, _ in plan["source_groups"]:
+            items.append((desktop_routes.WEB_SOURCE_PREFIX + sid, f"独立订阅：{label}"))
+        items.append(("node", "指定单个节点"))
+    return items
+
+
+def general_follow_label(value, doc=None):
+    """Human-readable confirmation message after changing general non-China traffic routing."""
+    if value in GROUPS:
+        from targets import PRESETS
+        return f"非大陆流量已跟随 {PRESETS[value].title} 的当前线路。"
+    if value == desktop_routes.WEB_LOW_COST:
+        return "非大陆流量已切换为独立低倍率自动优选（与 AI 线路解耦）。"
+    if isinstance(value, str) and value.startswith(desktop_routes.WEB_SOURCE_PREFIX):
+        sid = value[len(desktop_routes.WEB_SOURCE_PREFIX):]
+        doc = load() if doc is None else doc
+        label = next((s["label"] for s in doc.get("sources", []) if s["id"] == sid), sid)
+        return f"非大陆流量已切换至独立订阅「{label}」（自动优选，与 AI 线路解耦）。"
+    if isinstance(value, str) and value.startswith(desktop_routes.WEB_NODE_PREFIX):
+        node = value[len(desktop_routes.WEB_NODE_PREFIX):]
+        return f"非大陆流量已固定使用节点「{node}」（与 AI 线路解耦）。"
+    return "非大陆流量分流已更新。"
 
 
 def runtime_env():
@@ -405,7 +486,7 @@ def write_config(f, doc, state, uplink=None):
     info = uplink or current_uplink()
     if state["name"] == "sing-box":
         cfg = singbox.service(doc["nodes"], info["interface"], proxy_port(), GROUPS, SERVICE_DOMAINS,
-                              state, directory(), info["dns"], general_follow())
+                              state, directory(), info["dns"], general_follow(), doc=doc)
         json.dump(cfg, f)
     else:
         yaml.safe_dump(config(doc, info, state=state), f, allow_unicode=True)
@@ -740,10 +821,15 @@ def apply_pool(old, doc):
     with rendered_file(doc, uplink=live) as f:
         check_file(f.name)
         eligible, _ = eligible_nodes(doc, engine_state()["name"])
+        plan = web_plan_for(doc)
+        web_all = set(runtime.get(plan["tag"], {}).get("all", ()))
         runtime_matches = (len(previous) == len(GROUPS)
-                           and desktop_routes.selector(doc["nodes"]) in runtime
+                           and plan["tag"] in runtime
+                           and set(plan["members"]).issubset(web_all)
                            and all(set(runtime.get(g, {}).get("all", ())) == set(eligible) for g in GROUPS.values()))
-        if old and old["nodes"] == doc["nodes"] and runtime_matches:
+        if (old and old["nodes"] == doc["nodes"]
+                and old.get("extra_web_nodes") == doc.get("extra_web_nodes")
+                and runtime_matches):
             systemctl("enable", "--now")
             wait_ready()
             if persist:
@@ -752,7 +838,8 @@ def apply_pool(old, doc):
         try:
             if persist:
                 save(doc)
-            if previous and (engine_state()["name"] == "sing-box" or desktop_routes.selector(old["nodes"]) not in runtime):
+            old_tag = desktop_routes.selector(all_proxy_nodes(old)) if old else ""
+            if previous and (engine_state()["name"] == "sing-box" or old_tag not in runtime):
                 systemctl("restart")
             elif previous:
                 api_put("/configs?force=true", {"path":f.name})
@@ -823,28 +910,31 @@ def restore_groups(doc, previous):
                 close_stale_connections(group, active)
 
 
-    tag = desktop_routes.selector(doc["nodes"])
-    wanted = GROUPS[general_follow()]
+    plan = web_plan_for(doc)
+    tag = plan["tag"]
+    wanted = plan["target"]
     if runtime.get(tag, {}).get("now") != wanted:
         api_put("/proxies/" + tag, {"name":wanted})
 
 
-def desktop_ready():
+def desktop_ready(follow=None):
     require_running()
     if not enabled():
         raise control.ControlError("请先导入自己的订阅。")
     doc = load()
-    tag = desktop_routes.selector(doc["nodes"])
+    plan = web_plan_for(doc, follow=follow)
+    tag = plan["tag"]
     wait_ready()
     groups = api_get("/proxies")["proxies"]
-    if tag not in groups:
+    if tag not in groups or plan["target"] not in set(groups[tag].get("all", ())):
         apply_pool(doc, doc)
     group = api_get("/proxies/" + tag)
-    if set(group.get("all", ())) != set(GROUPS.values()):
+    if not set(GROUPS.values()).issubset(set(group.get("all", ()))) or plan["target"] not in set(group.get("all", ())):
         raise control.ControlError("普通流量分流尚未就绪。")
-    wanted = GROUPS[general_follow()]
-    if group.get("now") != wanted:
-        api_put("/proxies/" + tag, {"name":wanted})
+    if follow is None:
+        wanted = plan["target"]
+        if group.get("now") != wanted:
+            api_put("/proxies/" + tag, {"name":wanted})
     with socket.create_connection(("127.0.0.1", proxy_port()), timeout=2) as conn:
         conn.sendall(bytes((5,1,0)))
         with conn.makefile("rb") as reply:
@@ -854,12 +944,18 @@ def desktop_ready():
 
 
 def set_general_follow(preset):
-    if preset not in GROUPS:
+    if not valid_general_follow(preset):
         raise control.ControlError("未知的普通流量线路。")
-    tag = desktop_ready()
+    doc = load()
+    if not doc:
+        raise control.ControlError("请先导入自己的订阅。")
+    plan = web_plan_for(doc, follow=preset)
+    if plan["effective"] != preset:
+        raise control.ControlError("所选普通流量线路当前不可用，请重新选择。")
+    tag = desktop_ready(follow=preset)
     endpoint = "/proxies/" + tag
     previous = api_get(endpoint)["now"]
-    wanted = GROUPS[preset]
+    wanted = plan["target"]
     try:
         api_put(endpoint, {"name":wanted})
         if api_get(endpoint)["now"] != wanted:
@@ -879,9 +975,14 @@ def prepare_refresh(old, label=None, due_only=False):
     updated = []
     errors = []
     touched = False
+    try:
+        active_follow = general_follow()
+    except control.ControlError:
+        active_follow = ""
     for src in old["sources"]:
         entry = src
-        due = (source_enabled(src)
+        in_use = source_enabled(src) or active_follow == desktop_routes.WEB_SOURCE_PREFIX + str(src["id"])
+        due = (in_use
                and ("usage" not in src or now - src["updated"] >= 6 * 3600)
                and now - src.get("attempt", 0) >= 900)
         if (label is None or src["label"] == label) and (not due_only or due):
@@ -918,7 +1019,7 @@ def refresh_warning(src):
 
 def commit_refresh(old, prepared):
     doc, message, error = prepared
-    if doc["nodes"] != old["nodes"]:
+    if doc["nodes"] != old["nodes"] or doc.get("extra_web_nodes") != old.get("extra_web_nodes"):
         apply_pool(old, doc)
     elif doc != old:
         save(doc)

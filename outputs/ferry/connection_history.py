@@ -162,8 +162,8 @@ class Catalog:
         stamp = (st.st_ino, st.st_mtime_ns)
         if stamp != self.stamp:
             doc = subscription.load()
-            nodes = doc.get("nodes", [])
-            self.owners = doc.get("owners", {})
+            nodes = subscription.all_proxy_nodes(doc) if doc else []
+            self.owners = dict(doc.get("web_owners", doc.get("owners", {})))
             self.labels = {s["id"]:s["label"] for s in doc.get("sources", [])}
             self.names = {node["name"] for node in nodes}
             self.web = desktop_routes.selector(nodes)

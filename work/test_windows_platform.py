@@ -503,6 +503,13 @@ class QtGuiSmokeTest(unittest.TestCase):
                 win.sources_page._row_switches["主订阅"].setChecked(False)
                 self.assertTrue(win.sources_page._row_switches["主订阅"].isChecked())
                 self.assertIn("至少需要保留一份", win.sources_page.feedback.text())
+                # ProxyPage shows decoupled general traffic options including low_cost, paused source and fixed node.
+                win.proxy_page.refresh()
+                follow_keys = [win.proxy_page.follow_combo.itemData(i)
+                               for i in range(win.proxy_page.follow_combo.count())]
+                self.assertIn("low_cost", follow_keys)
+                self.assertIn("source:sub-b", follow_keys)
+                self.assertIn("node", follow_keys)
             finally:
                 win.timer.stop()
                 if win.tray is not None:
@@ -1241,6 +1248,72 @@ class SubscriptionQuotaExclusionTest(unittest.TestCase):
                 self.assertEqual(len(survivor["sources"]), 1)
                 self.assertTrue(sub.source_enabled(survivor["sources"][0]))
                 self.assertEqual([n["name"] for n in survivor["nodes"]], ["【备用订阅】B1"])
+
+    def test_decoupled_general_traffic_plan_low_cost_and_paused_source(self):
+        import desktop_routes
+        import singbox
+        self.assertEqual(
+            desktop_routes.low_cost_nodes(["台湾 x2.0", "美国专线", "香港 x0.1", "日本 x0.5"]),
+            ["香港 x0.1", "日本 x0.5"],
+        )
+        self.assertEqual(
+            desktop_routes.low_cost_nodes(["台湾 x2.0", "美国专线", "日本 x1.5"]),
+            ["美国专线"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "ferry"
+            with patch.dict(os.environ, XDG_STATE_HOME=tmp, LOCALAPPDATA=tmp, APPDATA=tmp), \
+                    patch.object(route_tool, "STATE", state_root):
+                doc = sub.pool("p-web", [
+                    {"id": "sub-ai", "label": "AI专线", "url": "https://a.invalid/sub",
+                     "nodes": [
+                         {"name": "香港 x0.1", "type": "http", "server": "198.51.100.1", "port": 8080},
+                         {"name": "美国专线", "type": "http", "server": "198.51.100.2", "port": 8080},
+                         {"name": "台湾 x2.0", "type": "http", "server": "198.51.100.3", "port": 8080},
+                     ],
+                     "skipped": 0, "updated": 1, "attempt": 0, "prefix": False,
+                     "usage": {"upload": 0, "download": 0, "total": 100, "expire": 0}},
+                    {"id": "sub-socks", "label": "Socks", "url": "https://b.invalid/sub",
+                     "nodes": [
+                         {"name": "S1", "type": "http", "server": "198.51.100.4", "port": 8080},
+                     ],
+                     "skipped": 0, "updated": 1, "attempt": 0, "prefix": True, "enabled": False,
+                     "usage": {"upload": 0, "download": 10, "total": 1000, "reset_day": 10}},
+                ])
+                sub.save(doc)
+                self.assertEqual([n["name"] for n in doc["nodes"]], ["香港 x0.1", "美国专线", "台湾 x2.0"])
+                self.assertEqual([n["name"] for n in doc["extra_web_nodes"]], ["【Socks】S1"])
+                sub.write_private("follow.json", {"preset": "source:sub-socks"})
+                self.assertIn("当前正用于普通非大陆流量", sub.source_status_note(doc, doc["sources"][1]))
+
+                cfg = sub.config(doc, uplink={"interface": "eth0", "dns": ["1.1.1.1"]})
+                groups = {g["name"]: g for g in cfg["proxy-groups"]}
+                # AI groups strictly exclude manually paused Socks nodes.
+                self.assertNotIn("【Socks】S1", groups["AI-ROUTE"]["proxies"])
+                # Dedicated web groups include low_cost (0.1x only!) and paused Socks source.
+                self.assertEqual(groups["AI-ROUTE-WEB-LOW"]["proxies"], ["香港 x0.1"])
+                self.assertEqual(groups["AI-ROUTE-WEB-SRC-sub-socks"]["proxies"], ["【Socks】S1"])
+                self.assertEqual(groups["AI-ROUTE-WEB"]["proxies"][0], "AI-ROUTE-WEB-SRC-sub-socks")
+
+                sb_cfg = singbox.service(
+                    doc["nodes"], "eth0", 8899, sub.GROUPS, sub.SERVICE_DOMAINS,
+                    {"name": "sing-box", "port": 19090, "secret": "tok"},
+                    Path(tmp), ["1.1.1.1"], follow="source:sub-socks", doc=doc,
+                )
+                outs = {o["tag"]: o for o in sb_cfg["outbounds"]}
+                self.assertNotIn("【Socks】S1", outs["AI-ROUTE"]["outbounds"])
+                self.assertEqual(outs["AI-ROUTE-WEB-LOW"]["outbounds"], ["香港 x0.1"])
+                self.assertEqual(outs["AI-ROUTE-WEB-SRC-sub-socks"]["outbounds"], ["【Socks】S1"])
+                self.assertEqual(outs["AI-ROUTE-WEB"]["default"], "AI-ROUTE-WEB-SRC-sub-socks")
+
+                # Exhausted paused source is excluded from extra_web_nodes and falls back safely.
+                exhausted_doc = sub.pool("p-web", [
+                    doc["sources"][0],
+                    {**doc["sources"][1], "usage": {"upload": 1000, "download": 0, "total": 1000}},
+                ])
+                self.assertEqual(exhausted_doc["extra_web_nodes"], [])
+                plan = sub.web_plan_for(exhausted_doc, "mihomo", follow="source:sub-socks")
+                self.assertEqual(plan["target"], "AI-ROUTE")
 
 
 if __name__ == "__main__":

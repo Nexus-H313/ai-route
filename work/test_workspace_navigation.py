@@ -638,6 +638,31 @@ class WorkspaceNavigation(unittest.TestCase):
         self.assertIn("至少需要保留一份", view.feedback.get_text())
         self.apply.assert_not_called()
 
+    def test_proxy_decoupled_general_follow_modes_and_node_picker(self):
+        from unittest.mock import MagicMock
+        w, view = self.w, self.w.management
+        desktop = MagicMock(return_value="已更新")
+        view.desktop_action = desktop
+        options = [
+            ("gemini", "跟随 Gemini"),
+            ("claude", "跟随 Claude"),
+            ("openai", "跟随 GPT / Codex"),
+            ("low_cost", "独立低倍率（自动优选）"),
+            ("source:s2", "独立订阅：Socks"),
+            ("node", "指定单个节点"),
+        ]
+        view.set_follow_state(options, ["香港 x0.1", "【Socks】S1"], "gemini", True)
+        self.assertFalse(view.follow_node_row.get_visible())
+        view.follow.set_active_id("low_cost")
+        desktop.assert_called_with("follow", "low_cost")
+        view.follow.set_active_id("source:s2")
+        desktop.assert_called_with("follow", "source:s2")
+        view.follow.set_active_id("node")
+        self.assertTrue(view.follow_node_row.get_visible())
+        desktop.assert_called_with("follow", "node:香港 x0.1")
+        view.follow_node.set_active_id("【Socks】S1")
+        desktop.assert_called_with("follow", "node:【Socks】S1")
+
     def test_file_qr_and_camera_entries(self):
         view = self.w.management
         self.w.open_subscription()
