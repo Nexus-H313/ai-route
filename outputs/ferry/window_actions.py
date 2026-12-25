@@ -31,7 +31,7 @@ class WindowActionsMixin:
         except FileNotFoundError:
             stamp = None
         minute = int(time.time() // 60)
-        if not isinstance(self.source_stamp, tuple) or self.source_stamp[:2] != (stamp, minute):
+        if not self.management.toggling and (not isinstance(self.source_stamp, tuple) or self.source_stamp[:2] != (stamp, minute)):
             doc = subscription.load()
             view_sig = (
                 stamp,
@@ -136,19 +136,20 @@ class WindowActionsMixin:
         if view.busy:
             return
         refreshing = action == "refresh"
+        toggling = action in ("enable", "disable")
         if refreshing:
             if name in view.refreshing or None in view.refreshing or (name is None and view.refreshing):
                 return
             view.refreshing.add(name)
             view.feedback.set_text("")
+        elif toggling:
+            if name in view.toggling or name in view.refreshing or None in view.refreshing:
+                return
+            view.toggling.add(name)
+            view.feedback.set_text("正在启用订阅参与选线…" if action == "enable" else "正在暂停订阅参与选线…")
         else:
             view.busy = True
-            busy_texts = {
-                "remove": "正在移除订阅…",
-                "enable": "正在启用订阅参与选线…",
-                "disable": "正在暂停订阅参与选线…",
-            }
-            view.feedback.set_text(busy_texts.get(action, "正在导入订阅…"))
+            view.feedback.set_text("正在移除订阅…" if action == "remove" else "正在导入订阅…")
         view.sync_actions()
         submitted_link, submitted_name = view.link.get_text(), view.name.get_text()
 
@@ -160,6 +161,10 @@ class WindowActionsMixin:
                     view.name.set_text("")
             if refreshing:
                 view.refreshing.discard(name)
+            elif toggling:
+                view.toggling.discard(name)
+                if not success:
+                    self.source_stamp = None
             else:
                 view.busy = False
             view.sync_actions()

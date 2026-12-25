@@ -912,8 +912,9 @@ class SourcesPage(QWidget):
         self.busy = False
         self.syncing = False
         self.stamp = object()
+        self._toggling = set()
         self._row_switches = {}
-        self._row_buttons = []
+        self._row_buttons = {}
 
         outer, layout = _scroll_page("订阅管理")
         top_layout = QVBoxLayout(self)
@@ -1030,9 +1031,29 @@ class SourcesPage(QWidget):
             self._run_source("remove", None, label)
 
     def _toggle_source(self, label, enabled):
-        if self.syncing or self.busy:
+        if self.syncing or self.busy or label in self._toggling:
             return
-        self._run_source("enable" if enabled else "disable", None, label)
+        self._toggling.add(label)
+        self._sync_controls()
+        self.feedback.setText("正在启用订阅参与选线…" if enabled else "正在暂停订阅参与选线…")
+
+        def run():
+            return route_tool.change_source("enable" if enabled else "disable", None, label)
+
+        def done(ok, value):
+            self._toggling.discard(label)
+            if ok:
+                self.feedback.setText(str(value))
+            else:
+                self.feedback.setText(str(value) if isinstance(value, route_tool.control.ControlError) else "订阅操作未完成。")
+            if not self._toggling:
+                self.stamp = object()
+                self.refresh()
+                self.owner.refresh_all()
+            else:
+                self._sync_controls()
+
+        self.owner.bridge.run(run, done)
 
     def apply_theme(self, mode):
         for sw in self._row_switches.values():
@@ -1042,20 +1063,15 @@ class SourcesPage(QWidget):
         if self.busy:
             return
         self.busy = True
-        self._set_enabled(False)
-        busy_texts = {
-            "enable": "正在启用订阅参与选线…",
-            "disable": "正在暂停订阅参与选线…",
-            "remove": "正在移除订阅…",
-        }
-        self.feedback.setText(busy_texts.get(action, "正在处理订阅…"))
+        self._sync_controls()
+        self.feedback.setText("正在移除订阅…" if action == "remove" else "正在处理订阅…")
 
         def run():
             return route_tool.change_source(action, url, name)
 
         def done(ok, value):
             self.busy = False
-            self._set_enabled(True)
+            self._sync_controls()
             if ok:
                 self.feedback.setText(str(value))
                 if action in ("import", "import-file", "import-qr"):
@@ -1069,16 +1085,32 @@ class SourcesPage(QWidget):
 
         self.owner.bridge.run(run, done)
 
-    def _set_enabled(self, enabled):
-        self.add_url_btn.setEnabled(enabled and bool(self.url_input.text().strip()))
-        for btn in (self.add_file_btn, self.add_qr_btn, self.refresh_all_btn, *self._row_buttons):
-            btn.setEnabled(enabled)
+    def _sync_controls(self):
+        idle = not self.busy
+        self.add_url_btn.setEnabled(idle and bool(self.url_input.text().strip()))
+        for btn in (self.add_file_btn, self.add_qr_btn):
+            btn.setEnabled(idle)
+        self.refresh_all_btn.setEnabled(idle and bool(self._row_switches))
         enabled_count = sum(1 for sw in self._row_switches.values() if sw.isChecked())
-        for sw in self._row_switches.values():
+        for lbl, sw in self._row_switches.items():
+            row_busy = self.busy or lbl in self._toggling
             sole_enabled = sw.isChecked() and enabled_count <= 1
-            sw.setEnabled(enabled and not sole_enabled)
+            sw.setEnabled(not row_busy and not sole_enabled)
+            sw.setToolTip(
+                "至少需要保留一份参与选线的订阅"
+                if sole_enabled
+                else "参与选线：关闭后保留订阅记录，但不参与测速与自动选线"
+            )
+            for btn in self._row_buttons.get(lbl, ()):
+                btn.setEnabled(not row_busy)
+
+    def _set_enabled(self, enabled):
+        self.busy = not enabled
+        self._sync_controls()
 
     def refresh(self):
+        if self._toggling:
+            return
         path = subscription.directory() / "source.json"
         try:
             st = path.stat()
@@ -1158,6 +1190,11 @@ class SourcesPage(QWidget):
 
                 is_enabled = subscription.source_enabled(src)
                 sole_enabled = is_enabled and enabled_count <= 1
+                toggle_wrap = QWidget()
+                t_lay = QHBoxLayout(toggle_wrap)
+                t_lay.setContentsMargins(0, 0, 4, 0)
+                t_lay.setSpacing(6)
+                t_lay.addWidget(make_label("参与选线", "kicker", wrap=False))
                 sw = ToggleSwitch()
                 sw.set_theme_mode(theme_mode)
                 sw.setChecked(is_enabled)
@@ -1168,6 +1205,7 @@ class SourcesPage(QWidget):
                     else "参与选线：关闭后保留订阅记录，但不参与测速与自动选线"
                 )
                 sw.toggled.connect(lambda checked, lbl=src["label"]: self._toggle_source(lbl, checked))
+                t_lay.addWidget(sw)
                 self._row_switches[src["label"]] = sw
 
                 upd = QPushButton("更新")
@@ -1178,8 +1216,8 @@ class SourcesPage(QWidget):
                 rem.setCursor(Qt.CursorShape.PointingHandCursor)
                 rem.setEnabled(not self.busy)
                 rem.clicked.connect(lambda _=False, lbl=src["label"]: self._remove(lbl))
-                self._row_buttons.extend((upd, rem))
-                r_lay.addWidget(sw, 0, Qt.AlignmentFlag.AlignVCenter)
+                self._row_buttons[src["label"]] = (upd, rem)
+                r_lay.addWidget(toggle_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
                 r_lay.addWidget(upd, 0, Qt.AlignmentFlag.AlignVCenter)
                 r_lay.addWidget(rem, 0, Qt.AlignmentFlag.AlignVCenter)
                 self.list_container.addWidget(row_w)

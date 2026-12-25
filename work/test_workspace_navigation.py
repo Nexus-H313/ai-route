@@ -545,7 +545,9 @@ class WorkspaceNavigation(unittest.TestCase):
         w.open_subscription()
         self.assertEqual(len(view.rows.get_children()),3)
         second=view.rows.get_children()[2]
-        self.assertIs(second.get_children()[1], view.row_toggles["同事"])
+        toggle_box = second.get_children()[1]
+        self.assertEqual(toggle_box.get_children()[0].get_text(), "参与选线")
+        self.assertIs(toggle_box.get_children()[1], view.row_toggles["同事"])
         second.get_children()[2].clicked();drain()
         self.apply.assert_called_once_with("refresh",None,"同事")
         view.link.set_text("https://example.invalid/new")
@@ -604,14 +606,26 @@ class WorkspaceNavigation(unittest.TestCase):
         self.assertIn("更新", view.feedback.get_text())
 
     def test_source_row_toggles_dispatch_disable_and_lock_sole_enabled_source(self):
+        import threading
         w, view = self.w, self.w.management
         w.open_subscription()
-        view.set_sources([("工作", "28 条线路", {}, True), ("备用", "5 条线路", {}, True)])
+        view.set_sources([("工作", "28 条线路", {}, True), ("备用", "5 条线路", {}, True), ("第三", "3 条线路", {}, True)])
         self.assertTrue(view.row_toggles["工作"].is_sensitive())
         self.assertTrue(view.row_toggles["备用"].is_sensitive())
-        self.apply.return_value = "已暂停「备用」参与选线"
-        view.row_toggles["备用"].set_active(False)
-        drain()
+        release = threading.Event()
+        self.apply.side_effect = lambda *_: release.wait(5) and "已暂停「备用」参与选线"
+        try:
+            view.row_toggles["备用"].set_active(False)
+            # Only the toggled row dims; unrelated rows and add form stay interactive without grey-flashing.
+            self.assertFalse(view.row_toggles["备用"].is_sensitive())
+            self.assertFalse(view.row_actions["备用"][0].is_sensitive())
+            self.assertTrue(view.row_toggles["工作"].is_sensitive())
+            self.assertTrue(view.row_actions["工作"][0].is_sensitive())
+            self.assertTrue(view.row_actions["第三"][0].is_sensitive())
+            self.assertTrue(view.from_clash.is_sensitive())
+        finally:
+            release.set()
+            drain()
         self.apply.assert_called_once_with("disable", None, "备用")
         view.set_sources([("工作", "28 条线路", {}, True), ("备用", "5 条线路", {}, False)])
         self.assertIn("已手动暂停 1 份", view.summary.get_text())

@@ -231,6 +231,7 @@ class ManagementView:
         self.desktop_action = desktop_action
         self.busy = False
         self.refreshing = set()
+        self.toggling = set()
         self.row_actions = {}
         self.row_toggles = {}
         self._syncing_sources = False
@@ -475,8 +476,10 @@ class ManagementView:
             w.set_sensitive(not self.busy)
         enabled_count = sum(1 for sw in self.row_toggles.values() if sw.get_active())
         for name, (refresh, remove) in self.row_actions.items():
-            pending = None in self.refreshing or name in self.refreshing
-            refresh.set_label("更新中…" if pending else "更新")
+            pending_refresh = None in self.refreshing or name in self.refreshing
+            pending_toggle = name in self.toggling
+            pending = pending_refresh or pending_toggle
+            refresh.set_label("更新中…" if pending_refresh else "更新")
             refresh.set_sensitive(not self.busy and not pending)
             remove.set_sensitive(not self.busy and not pending)
             toggle = self.row_toggles.get(name)
@@ -528,15 +531,23 @@ class ManagementView:
                     col.pack_start(bar, False, False, 0)
                 col.pack_start(text(expiry + " · " + detail, "route-kicker"), False, False, 0)
                 row.pack_start(col, True, True, 0)
+                toggle_box = Gtk.Box(spacing=6)
+                toggle_box.set_valign(Gtk.Align.CENTER)
+                toggle_box.set_margin_end(4)
+                toggle_label = text("参与选线", "route-kicker")
+                toggle_label.set_line_wrap(False)
+                toggle_label.set_valign(Gtk.Align.CENTER)
                 toggle = Gtk.Switch(valign=Gtk.Align.CENTER)
                 toggle.set_active(active)
                 toggle.get_accessible().set_name(f"{name} 参与选线")
                 toggle.connect("notify::active", lambda w, _, n=name: self._toggle_source(n, w.get_active()))
+                toggle_box.pack_start(toggle_label, False, False, 0)
+                toggle_box.pack_start(toggle, False, False, 0)
                 refresh = button("更新", lambda _, n=name: self.change_source("refresh", None, n))
                 remove = button("移除", lambda _, n=name: self.remove_source(n))
                 self.row_actions[name] = (refresh, remove)
                 self.row_toggles[name] = toggle
-                row.pack_start(toggle, False, False, 0)
+                row.pack_start(toggle_box, False, False, 0)
                 row.pack_start(refresh, False, False, 0)
                 row.pack_start(remove, False, False, 0)
                 self.rows.pack_start(row, False, False, 0)
