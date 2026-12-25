@@ -1033,6 +1033,8 @@ def change_source(action, url=None, label=None):
         warning = ""
         if action == "remove":
             doc = subscription.remove_source(label)
+        elif action in ("enable", "disable"):
+            doc = subscription.set_source_enabled(label, action == "enable")
         elif action == "refresh":
             # An import, removal or another refresh may have won the race.
             if previous != snapshot:
@@ -1053,39 +1055,58 @@ def change_source(action, url=None, label=None):
         else:
             raise ValueError("未知订阅操作")
         if doc:
-            prev_excluded = set(previous.get("excluded", ()))
-            curr_excluded = set(doc.get("excluded", ()))
-            restored = [s["label"] for s in doc["sources"] if s["id"] in prev_excluded and s["id"] not in curr_excluded]
-            paused_now = [s["label"] for s in doc["sources"] if s["id"] in curr_excluded and s["id"] not in prev_excluded]
+            prev_auto_excluded = {sid for sid, r in previous.get("excluded", {}).items() if r != "disabled"}
+            curr_auto_excluded = {sid for sid, r in doc.get("excluded", {}).items() if r != "disabled"}
+            curr_manual_excluded = {sid for sid, r in doc.get("excluded", {}).items() if r == "disabled"}
+            restored = [s["label"] for s in doc["sources"]
+                        if s["id"] in prev_auto_excluded and s["id"] not in curr_auto_excluded
+                        and s["id"] not in curr_manual_excluded]
+            paused_now = [s["label"] for s in doc["sources"]
+                          if s["id"] in curr_auto_excluded and s["id"] not in prev_auto_excluded]
             notes = []
             if restored:
                 notes.append("已恢复纳入：" + "、".join(restored))
             if paused_now:
                 notes.append("已自动暂停：" + "、".join(paused_now))
-            elif curr_excluded:
-                notes.append(f"已自动暂停 {len(curr_excluded)} 份无额度/到期订阅")
+            elif curr_auto_excluded:
+                notes.append(f"已自动暂停 {len(curr_auto_excluded)} 份无额度/到期订阅")
             elif doc.get("all_unavailable"):
-                notes.append("所有订阅均无额度或已到期，暂保留现有线路")
-            message = (f"{len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路"
-                       f" · 跳过 {doc['skipped']} 项。本地代理 127.0.0.1:{subscription.proxy_port()}")
-            if notes:
-                message += " · " + "；".join(notes)
-            if warning:
-                message += " · " + warning
-            if subscription.stopped():
-                message = f"已保存 {len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路。点「启动代理」后生效。"
+                notes.append("所有已启用订阅均无额度或已到期，暂保留现有线路")
+            if action == "disable":
+                message = f"已暂停「{label}」参与选线 · 当前 {len(doc['nodes'])} 条线路"
                 if notes:
-                    message += " " + "；".join(notes)
+                    message += " · " + "；".join(notes)
+            elif action == "enable":
+                src = next((s for s in doc["sources"] if s["label"] == label), None)
+                if src and src["id"] in curr_auto_excluded:
+                    message = f"已开启「{label}」，但该订阅当前无额度或已到期"
+                else:
+                    message = f"已启用「{label}」参与选线 · 当前 {len(doc['nodes'])} 条线路"
+                if notes:
+                    message += " · " + "；".join(notes)
+            else:
+                if curr_manual_excluded:
+                    notes.append(f"已手动暂停 {len(curr_manual_excluded)} 份订阅")
+                message = (f"{len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路"
+                           f" · 跳过 {doc['skipped']} 项。本地代理 127.0.0.1:{subscription.proxy_port()}")
+                if notes:
+                    message += " · " + "；".join(notes)
                 if warning:
-                    message += " " + warning
-            elif not previous:
-                proxy = _desktop_proxy()
-                try:
-                    desktop_message = proxy.claim()
-                except Exception:
-                    desktop_message = "订阅已保存，后台将重试接管系统代理。"
-                if desktop_message:
-                    message += " · " + desktop_message
+                    message += " · " + warning
+                if subscription.stopped():
+                    message = f"已保存 {len(doc['sources'])} 份订阅 · {len(doc['nodes'])} 条线路。点「启动代理」后生效。"
+                    if notes:
+                        message += " " + "；".join(notes)
+                    if warning:
+                        message += " " + warning
+                elif not previous:
+                    proxy = _desktop_proxy()
+                    try:
+                        desktop_message = proxy.claim()
+                    except Exception:
+                        desktop_message = "订阅已保存，后台将重试接管系统代理。"
+                    if desktop_message:
+                        message += " · " + desktop_message
         else:
             message = "已移除独立订阅。" + control.source_prompt()
         with settings_lock():

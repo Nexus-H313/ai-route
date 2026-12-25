@@ -119,6 +119,11 @@ def load():
     return pool(data["id"], data["sources"])
 
 
+def source_enabled(src):
+    """Return True when this subscription is manually enabled to participate in route selection."""
+    return src.get("enabled", True) is not False
+
+
 def source_unavailable_reason(src, now=None):
     """Return 'exhausted', 'expired', 'exhausted_expired', or '' from reported quota/expiry."""
     usage = src.get("usage")
@@ -154,6 +159,7 @@ _UNAVAILABLE_LABELS = {
     "exhausted": "流量已用尽",
     "expired": "订阅已到期",
     "exhausted_expired": "流量已用尽且已到期",
+    "disabled": "已手动暂停",
 }
 
 
@@ -162,6 +168,8 @@ def source_status_note(doc, src):
     sid = src.get("id")
     excluded = doc.get("excluded", {})
     if sid in excluded:
+        if excluded[sid] == "disabled":
+            return "已手动暂停 · 不参与选线与后台检测"
         label = _UNAVAILABLE_LABELS.get(excluded[sid], "订阅不可用")
         return f"{label} · 已自动暂停线路（恢复额度后更新即可纳入）"
     all_unavail = doc.get("all_unavailable", {})
@@ -174,10 +182,9 @@ def source_status_note(doc, src):
 def pool(identity, sources, *, now=None):
     """Keep existing aliases stable even when two providers use the same name.
 
-    Sources whose reported quota is exhausted or whose subscription has expired
-    are automatically excluded from active routing and probing while at least
-    one other source remains available, and automatically re-included once
-    quota/validity is restored.
+    Sources manually disabled by the user or whose reported quota is exhausted
+    / subscription has expired are excluded from active routing and probing
+    while at least one other source remains available.
     """
     occupied = set()
     owners = {}
@@ -186,14 +193,26 @@ def pool(identity, sources, *, now=None):
         saved = src.get("aliases", {})
         src["aliases"] = {n["name"]:saved[n["name"]] for n in src["nodes"] if n["name"] in saved}
         occupied.update(src["aliases"].values())
+    disabled = {src["id"]: "disabled" for src in sources if not source_enabled(src)}
     unavailable = {}
     for src in sources:
+        if src["id"] in disabled:
+            continue
         reason = source_unavailable_reason(src, now=now)
         if reason:
             unavailable[src["id"]] = reason
-    has_active = any(src["id"] not in unavailable for src in sources)
-    excluded = dict(unavailable) if has_active else {}
-    all_unavailable = {} if has_active else dict(unavailable)
+    enabled_sources = [src for src in sources if src["id"] not in disabled]
+    if enabled_sources:
+        has_active = any(src["id"] not in unavailable for src in enabled_sources)
+        excluded = dict(disabled)
+        if has_active:
+            excluded.update(unavailable)
+            all_unavailable = {}
+        else:
+            all_unavailable = dict(unavailable)
+    else:
+        excluded = {}
+        all_unavailable = dict(disabled)
     for src in sources:
         active = src["id"] not in excluded
         for node in src["nodes"]:
@@ -862,7 +881,9 @@ def prepare_refresh(old, label=None, due_only=False):
     touched = False
     for src in old["sources"]:
         entry = src
-        due = ("usage" not in src or now - src["updated"] >= 6 * 3600) and now - src.get("attempt", 0) >= 900
+        due = (source_enabled(src)
+               and ("usage" not in src or now - src["updated"] >= 6 * 3600)
+               and now - src.get("attempt", 0) >= 900)
         if (label is None or src["label"] == label) and (not due_only or due):
             touched = True
             try:
@@ -930,6 +951,24 @@ def refresh_if_due():
         return "订阅更新未完成，沿用已保存的线路"
 
 
+def set_source_enabled(label, is_enabled):
+    old = load()
+    if not old:
+        raise control.ControlError("请先添加订阅。")
+    target = source_by_name(old, label)
+    want = bool(is_enabled)
+    if source_enabled(target) == want:
+        return old
+    if not want and not any(s is not target and source_enabled(s) for s in old["sources"]):
+        raise control.ControlError("至少需要保留一份参与选线的订阅；如需暂停代理请点击「停止代理」。")
+    updated = [dict(s, enabled=want) if s is target else s for s in old["sources"]]
+    doc = pool(old["id"], updated)
+    if doc["nodes"] != old["nodes"]:
+        return apply_pool(old, doc)
+    save(doc)
+    return doc
+
+
 def remove_source(label=None):
     old = load()
     if not old:
@@ -939,6 +978,8 @@ def remove_source(label=None):
     removed = source_by_name(old, label) if label else old["sources"][0]
     remaining = [s for s in old["sources"] if s is not removed]
     if remaining:
+        if not any(source_enabled(s) for s in remaining):
+            remaining = [dict(remaining[0], enabled=True), *remaining[1:]]
         return apply_pool(old, pool(old["id"], remaining))
     deactivate()
     return {}

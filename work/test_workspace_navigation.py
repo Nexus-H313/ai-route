@@ -545,7 +545,8 @@ class WorkspaceNavigation(unittest.TestCase):
         w.open_subscription()
         self.assertEqual(len(view.rows.get_children()),3)
         second=view.rows.get_children()[2]
-        second.get_children()[1].clicked();drain()
+        self.assertIs(second.get_children()[1], view.row_toggles["同事"])
+        second.get_children()[2].clicked();drain()
         self.apply.assert_called_once_with("refresh",None,"同事")
         view.link.set_text("https://example.invalid/new")
         view.name.set_text("新来源")
@@ -601,6 +602,21 @@ class WorkspaceNavigation(unittest.TestCase):
         self.assertTrue(refresh.is_sensitive())
         self.assertEqual(view.name.get_text(), "稍后添加")
         self.assertIn("更新", view.feedback.get_text())
+
+    def test_source_row_toggles_dispatch_disable_and_lock_sole_enabled_source(self):
+        w, view = self.w, self.w.management
+        w.open_subscription()
+        view.set_sources([("工作", "28 条线路", {}, True), ("备用", "5 条线路", {}, True)])
+        self.assertTrue(view.row_toggles["工作"].is_sensitive())
+        self.assertTrue(view.row_toggles["备用"].is_sensitive())
+        self.apply.return_value = "已暂停「备用」参与选线"
+        view.row_toggles["备用"].set_active(False)
+        drain()
+        self.apply.assert_called_once_with("disable", None, "备用")
+        view.set_sources([("工作", "28 条线路", {}, True), ("备用", "5 条线路", {}, False)])
+        self.assertIn("已手动暂停 1 份", view.summary.get_text())
+        self.assertFalse(view.row_toggles["工作"].is_sensitive())
+        self.assertTrue(view.row_toggles["备用"].is_sensitive())
 
     def test_file_qr_and_camera_entries(self):
         view = self.w.management

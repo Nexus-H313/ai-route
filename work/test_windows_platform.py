@@ -484,6 +484,21 @@ class QtGuiSmokeTest(unittest.TestCase):
                 self.assertIn("已自动暂停 1 份", win.sources_page.summary_lbl.text())
                 texts = [lbl.text() for lbl in win.sources_page.findChildren(QLabel)]
                 self.assertTrue(any("流量已用尽 · 已自动暂停线路" in t for t in texts), texts)
+                # Manual disable toggle appears per source and locks the sole remaining enabled source.
+                self.assertEqual(set(win.sources_page._row_switches), {"主订阅", "备用订阅"})
+                self.assertTrue(win.sources_page._row_switches["主订阅"].isEnabled())
+                self.assertTrue(win.sources_page._row_switches["备用订阅"].isEnabled())
+                doc_paused = sub.pool("p-gui", [
+                    {**doc["sources"][0], "usage": {"upload": 0, "download": 0, "total": 100, "expire": 0}},
+                    {**doc["sources"][1], "enabled": False},
+                ])
+                sub.save(doc_paused)
+                win.sources_page.stamp = object()
+                win.sources_page.refresh()
+                self.assertIn("已手动暂停 1 份", win.sources_page.summary_lbl.text())
+                self.assertFalse(win.sources_page._row_switches["主订阅"].isEnabled())
+                self.assertTrue(win.sources_page._row_switches["备用订阅"].isEnabled())
+                self.assertFalse(win.sources_page._row_switches["备用订阅"].isChecked())
             finally:
                 win.timer.stop()
                 if win.tray is not None:
@@ -1161,6 +1176,67 @@ class SubscriptionQuotaExclusionTest(unittest.TestCase):
             self.assertFalse(old2.exists())
             self.assertTrue(active.exists())
             self.assertTrue(other.exists())
+
+    def test_manual_source_toggle_excludes_preserves_aliases_and_guards_last_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "ferry"
+            with patch.dict(os.environ, XDG_STATE_HOME=tmp, LOCALAPPDATA=tmp, APPDATA=tmp), \
+                    patch.object(route_tool, "STATE", state_root), \
+                    patch.object(sub, "apply_pool", side_effect=lambda old, doc: (sub.save(doc), doc)[1]) as apply_mock, \
+                    patch.object(route_tool, "start_worker"):
+                doc = sub.pool("p-toggle", [
+                    {"id": "sub-a", "label": "主订阅", "url": "https://a.invalid/sub",
+                     "nodes": [{"name": "A1", "type": "http", "server": "198.51.100.1", "port": 8080}],
+                     "skipped": 0, "updated": 1, "attempt": 0, "prefix": False,
+                     "usage": {"upload": 0, "download": 0, "total": 100, "expire": 0}},
+                    {"id": "sub-b", "label": "备用订阅", "url": "https://b.invalid/sub",
+                     "nodes": [{"name": "B1", "type": "http", "server": "198.51.100.2", "port": 8080}],
+                     "skipped": 0, "updated": 1, "attempt": 0, "prefix": True,
+                     "usage": {"upload": 0, "download": 0, "total": 100, "expire": 0}},
+                ])
+                sub.save(doc)
+                sub.write_private("power.json", {"enabled": True})
+
+                # 1) Disable 备用订阅 -> excluded from active pool, aliases preserved.
+                msg = route_tool.change_source("disable", label="备用订阅")
+                self.assertIn("已暂停「备用订阅」参与选线", msg)
+                loaded = sub.load()
+                self.assertEqual([n["name"] for n in loaded["nodes"]], ["A1"])
+                self.assertEqual(loaded["excluded"], {"sub-b": "disabled"})
+                src_b = next(s for s in loaded["sources"] if s["id"] == "sub-b")
+                self.assertEqual(src_b["aliases"], {"B1": "【备用订阅】B1"})
+                self.assertIn("已手动暂停", sub.source_status_note(loaded, src_b))
+                self.assertEqual(apply_mock.call_count, 1)
+
+                # 2) Auto background refresh (due_only=True) skips disabled subscription.
+                seen = []
+                def fake_download(url, *, usage=None):
+                    seen.append(url)
+                    return [{"name": "A1", "type": "http", "server": "198.51.100.1", "port": 8080}], 0
+                with patch.object(sub, "download", side_effect=fake_download), \
+                        patch.object(sub, "check_file"):
+                    sub.prepare_refresh(loaded, due_only=True)
+                self.assertEqual(seen, ["https://a.invalid/sub"])
+
+                # 3) Cannot disable the sole remaining enabled subscription.
+                with self.assertRaises(route_tool.control.ControlError) as ctx:
+                    route_tool.change_source("disable", label="主订阅")
+                self.assertIn("至少需要保留一份", str(ctx.exception))
+
+                # 4) Re-enable 备用订阅 -> nodes restored with identical aliases.
+                msg_on = route_tool.change_source("enable", label="备用订阅")
+                self.assertIn("已启用「备用订阅」参与选线", msg_on)
+                restored = sub.load()
+                self.assertEqual([n["name"] for n in restored["nodes"]], ["A1", "【备用订阅】B1"])
+                self.assertEqual(restored["excluded"], {})
+
+                # 5) Disable 备用订阅 then remove 主订阅 -> 备用订阅 auto re-enabled so pool stays active.
+                route_tool.change_source("disable", label="备用订阅")
+                route_tool.change_source("remove", label="主订阅")
+                survivor = sub.load()
+                self.assertEqual(len(survivor["sources"]), 1)
+                self.assertTrue(sub.source_enabled(survivor["sources"][0]))
+                self.assertEqual([n["name"] for n in survivor["nodes"]], ["【备用订阅】B1"])
 
 
 if __name__ == "__main__":

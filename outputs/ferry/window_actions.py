@@ -35,6 +35,7 @@ class WindowActionsMixin:
             doc = subscription.load()
             view_sig = (
                 stamp,
+                tuple((s["id"], subscription.source_enabled(s)) for s in doc.get("sources", [])),
                 tuple(sorted(doc.get("excluded", {}).items())),
                 tuple(sorted(doc.get("all_unavailable", {}).items())),
             )
@@ -49,7 +50,7 @@ class WindowActionsMixin:
                     warning = subscription.refresh_warning(src)
                     if warning:
                         detail += "\n" + warning
-                    records.append((src["label"], detail, src.get("usage", {})))
+                    records.append((src["label"], detail, src.get("usage", {}), subscription.source_enabled(src)))
                 self.management.set_sources(records)
                 self.management.set_core_nodes(doc.get("nodes", []))
                 self.source_id = doc.get("id")
@@ -142,7 +143,12 @@ class WindowActionsMixin:
             view.feedback.set_text("")
         else:
             view.busy = True
-            view.feedback.set_text("正在移除订阅…" if action == "remove" else "正在导入订阅…")
+            busy_texts = {
+                "remove": "正在移除订阅…",
+                "enable": "正在启用订阅参与选线…",
+                "disable": "正在暂停订阅参与选线…",
+            }
+            view.feedback.set_text(busy_texts.get(action, "正在导入订阅…"))
         view.sync_actions()
         submitted_link, submitted_name = view.link.get_text(), view.name.get_text()
 

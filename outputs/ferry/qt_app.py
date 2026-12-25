@@ -301,6 +301,7 @@ class FerryMainWindow(QMainWindow):
             app.setStyleSheet(qt_theme.stylesheet(mode))
         self._refresh_icons()
         self.service_page.apply_theme(mode)
+        self.sources_page.apply_theme(mode)
         self.proxy_page.apply_theme(mode)
         self.stats_page.apply_theme(mode)
         self.settings_page.apply_theme(mode)

@@ -232,6 +232,8 @@ class ManagementView:
         self.busy = False
         self.refreshing = set()
         self.row_actions = {}
+        self.row_toggles = {}
+        self._syncing_sources = False
         self._client_issues_sig = None
         self.sources_page, body = page("订阅管理")
         add = card()
@@ -471,50 +473,84 @@ class ManagementView:
         self.update.set_label("更新中…" if None in self.refreshing else "更新全部")
         for w in (self.file_button, self.image_button, self.camera_button, self.from_clash):
             w.set_sensitive(not self.busy)
+        enabled_count = sum(1 for sw in self.row_toggles.values() if sw.get_active())
         for name, (refresh, remove) in self.row_actions.items():
             pending = None in self.refreshing or name in self.refreshing
             refresh.set_label("更新中…" if pending else "更新")
             refresh.set_sensitive(not self.busy and not pending)
             remove.set_sensitive(not self.busy and not pending)
+            toggle = self.row_toggles.get(name)
+            if toggle is not None:
+                sole_enabled = toggle.get_active() and enabled_count <= 1
+                toggle.set_sensitive(not self.busy and not pending and not sole_enabled)
+                toggle.set_tooltip_text(
+                    "至少需要保留一份参与选线的订阅"
+                    if sole_enabled
+                    else "参与选线：关闭后保留订阅记录，但不参与测速与自动选线"
+                )
 
     def submit(self, *_):
         if self.add.get_sensitive():
             self.change_source("import", self.link.get_text().strip(), self.name.get_text().strip() or None)
 
     def set_sources(self, records):
-        self.count = len(records)
-        self.summary.set_text(f"已添加的订阅 · {self.count}")
+        normalized = [
+            (item[0], item[1], item[2], bool(item[3]) if len(item) > 3 else True)
+            for item in records
+        ]
+        self.count = len(normalized)
+        paused_count = sum(1 for _, _, _, active in normalized if not active)
+        summary = f"已添加的订阅 · {self.count}"
+        if paused_count:
+            summary += f"（已手动暂停 {paused_count} 份）"
+        self.summary.set_text(summary)
         self.row_actions.clear()
+        self.row_toggles.clear()
         for child in self.rows.get_children():
             child.destroy()
-        for i, (name, detail, usage) in enumerate(records):
-            if i:
-                self.rows.pack_start(Gtk.Separator(), False, False, 0)
-            row = Gtk.Box(spacing=8)
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            title = text(name, "route-nav-name")
-            title.set_line_wrap(False)
-            title.set_ellipsize(Pango.EllipsizeMode.END)
-            col.pack_start(title, False, False, 0)
-            quota, expiry, fraction = quota_summary(usage)
-            col.pack_start(text(quota, "route-muted"), False, False, 0)
-            if fraction is not None:
-                bar = style(Gtk.ProgressBar(fraction=fraction), "route-progress")
-                bar.get_accessible().set_name(f"{name} 已用流量占比")
-                bar.set_tooltip_text(f"已用 {fraction:.1%}")
-                col.pack_start(bar, False, False, 0)
-            col.pack_start(text(expiry + " · " + detail, "route-kicker"), False, False, 0)
-            row.pack_start(col, True, True, 0)
-            refresh = button("更新", lambda _, n=name: self.change_source("refresh", None, n))
-            remove = button("移除", lambda _, n=name: self.remove_source(n))
-            self.row_actions[name] = (refresh, remove)
-            row.pack_start(refresh, False, False, 0)
-            row.pack_start(remove, False, False, 0)
-            self.rows.pack_start(row, False, False, 0)
-        if not records:
-            self.rows.pack_start(text("暂无订阅", "route-muted"), False, False, 0)
-        self.rows.show_all()
+        self._syncing_sources = True
+        try:
+            for i, (name, detail, usage, active) in enumerate(normalized):
+                if i:
+                    self.rows.pack_start(Gtk.Separator(), False, False, 0)
+                row = Gtk.Box(spacing=8)
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                title = text(name, "route-nav-name")
+                title.set_line_wrap(False)
+                title.set_ellipsize(Pango.EllipsizeMode.END)
+                col.pack_start(title, False, False, 0)
+                quota, expiry, fraction = quota_summary(usage)
+                col.pack_start(text(quota, "route-muted"), False, False, 0)
+                if fraction is not None:
+                    bar = style(Gtk.ProgressBar(fraction=fraction), "route-progress")
+                    bar.get_accessible().set_name(f"{name} 已用流量占比")
+                    bar.set_tooltip_text(f"已用 {fraction:.1%}")
+                    col.pack_start(bar, False, False, 0)
+                col.pack_start(text(expiry + " · " + detail, "route-kicker"), False, False, 0)
+                row.pack_start(col, True, True, 0)
+                toggle = Gtk.Switch(valign=Gtk.Align.CENTER)
+                toggle.set_active(active)
+                toggle.get_accessible().set_name(f"{name} 参与选线")
+                toggle.connect("notify::active", lambda w, _, n=name: self._toggle_source(n, w.get_active()))
+                refresh = button("更新", lambda _, n=name: self.change_source("refresh", None, n))
+                remove = button("移除", lambda _, n=name: self.remove_source(n))
+                self.row_actions[name] = (refresh, remove)
+                self.row_toggles[name] = toggle
+                row.pack_start(toggle, False, False, 0)
+                row.pack_start(refresh, False, False, 0)
+                row.pack_start(remove, False, False, 0)
+                self.rows.pack_start(row, False, False, 0)
+            if not normalized:
+                self.rows.pack_start(text("暂无订阅", "route-muted"), False, False, 0)
+            self.rows.show_all()
+        finally:
+            self._syncing_sources = False
         self.sync_actions()
+
+    def _toggle_source(self, name, enabled):
+        if self._syncing_sources or self.busy:
+            return
+        self.change_source("enable" if enabled else "disable", None, name)
 
     def set_core_nodes(self, nodes):
         self.core_node.set_nodes(node["name"] for node in nodes)
