@@ -484,31 +484,32 @@ class QtGuiSmokeTest(unittest.TestCase):
                 self.assertIn("已自动暂停 1 份", win.sources_page.summary_lbl.text())
                 texts = [lbl.text() for lbl in win.sources_page.findChildren(QLabel)]
                 self.assertTrue(any("流量已用尽 · 已自动暂停线路" in t for t in texts), texts)
-                # Manual disable toggle appears per source and locks the sole remaining enabled source.
-                self.assertEqual(set(win.sources_page._row_switches), {"主订阅", "备用订阅"})
-                self.assertTrue(win.sources_page._row_switches["主订阅"].isEnabled())
-                self.assertTrue(win.sources_page._row_switches["备用订阅"].isEnabled())
-                doc_paused = sub.pool("p-gui", [
+                # Manual disable toggle appears per source and keeps sole enabled source active with bounce-back.
+                self.assertEqual(set(win.sources_page._row_switches), {"已耗尽机场", "可用机场"})
+                self.assertTrue(win.sources_page._row_switches["已耗尽机场"].isEnabled())
+                self.assertTrue(win.sources_page._row_switches["可用机场"].isEnabled())
+                doc_paused = sub.pool("qt-p1", [
                     {**doc["sources"][0], "usage": {"upload": 0, "download": 0, "total": 100, "expire": 0}},
                     {**doc["sources"][1], "enabled": False},
                 ])
                 sub.save(doc_paused)
+                qt_views._SOURCE_CACHE["stamp"] = object()
                 win.sources_page.stamp = object()
                 win.sources_page.refresh()
                 self.assertIn("已手动暂停 1 份", win.sources_page.summary_lbl.text())
-                self.assertTrue(win.sources_page._row_switches["主订阅"].isEnabled())
-                self.assertTrue(win.sources_page._row_switches["主订阅"].isChecked())
-                self.assertTrue(win.sources_page._row_switches["备用订阅"].isEnabled())
-                self.assertFalse(win.sources_page._row_switches["备用订阅"].isChecked())
-                win.sources_page._row_switches["主订阅"].setChecked(False)
-                self.assertTrue(win.sources_page._row_switches["主订阅"].isChecked())
+                self.assertTrue(win.sources_page._row_switches["已耗尽机场"].isEnabled())
+                self.assertTrue(win.sources_page._row_switches["已耗尽机场"].isChecked())
+                self.assertTrue(win.sources_page._row_switches["可用机场"].isEnabled())
+                self.assertFalse(win.sources_page._row_switches["可用机场"].isChecked())
+                win.sources_page._row_switches["已耗尽机场"].setChecked(False)
+                self.assertTrue(win.sources_page._row_switches["已耗尽机场"].isChecked())
                 self.assertIn("至少需要保留一份", win.sources_page.feedback.text())
                 # ProxyPage shows decoupled general traffic options including low_cost, paused source and fixed node.
                 win.proxy_page.refresh()
                 follow_keys = [win.proxy_page.follow_combo.itemData(i)
                                for i in range(win.proxy_page.follow_combo.count())]
                 self.assertIn("low_cost", follow_keys)
-                self.assertIn("source:sub-b", follow_keys)
+                self.assertIn("source:sb", follow_keys)
                 self.assertIn("node", follow_keys)
             finally:
                 win.timer.stop()
